@@ -518,7 +518,16 @@ class AgentLoop:
                     'reason':('Khách nhắn/hỏi nhưng chưa có nhân viên trả lời; chưa có đề xuất tạo đơn ERP.' if ds=='Khách hỏi' else 'Trao đổi giữa khách và nhân viên; chưa có đề xuất tạo đơn ERP.'),
                 })
         else:
-            self.intake.state(run['id'],'review',{'agent_run':run['id'],'agent_state':state,'erp_committed':False,'reason':agent_error if state=='review' else 'Đã phân tích; chưa có đề xuất tạo đơn ERP'})
+            has_proposal=any(t.get('tool')=='propose_order_draft' for t in trace)
+            if state=='review':
+                review_reason=agent_error
+            elif has_proposal:
+                review_reason='Đã tạo đề xuất đơn ERP nội bộ; chờ kiểm tra/xử lý'
+            elif has_action_tool:
+                review_reason='Đã phân tích và chuyển luồng xử lý liên quan; chưa có đề xuất tạo đơn ERP'
+            else:
+                review_reason='Đã phân tích; chưa có đề xuất tạo đơn ERP'
+            self.intake.state(run['id'],'review',{'agent_run':run['id'],'agent_state':state,'erp_committed':False,'reason':review_reason})
             if state=='review':self.intake.notify(run,'CẦN NHÂN VIÊN: Agent dừng ở bước phân tích ('+agent_error+'); cần đối chiếu yêu cầu đặt hàng.')
         if scope.get('auto_order') and any(t.get('tool')=='propose_order_draft' for t in trace):
             # A later model/tool failure must not discard an already verified proposal.
