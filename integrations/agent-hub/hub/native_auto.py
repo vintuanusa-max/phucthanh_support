@@ -15,6 +15,28 @@ GENERIC_REGION_LABELS={'front','back','left','right','brim','label','unknown','h
 
 SHARED_ARTWORK_POLICY=""" ARTWORK_SHARED_USES: Tách artwork cần xuất khỏi vị trí sử dụng. faces là các artwork duy nhất; mỗi face có usages liệt kê model_code, position, evidence_refs, evidence cho mọi mặt/mẫu dùng nó. Một group được dùng cho trước/sau cùng mẫu hoặc nhiều mẫu. Ví dụ A dùng mẫu1 trước, mẫu1 sau, mẫu2 sau; B dùng mẫu2 trước: chỉ 2 faces, A có3 usages. Trước khi ghi thiếu mặt, kiểm tra artwork đã chọn ở mặt/mẫu khác và toàn file. Không cần group riêng cho mỗi vị trí. Chỉ dùng chung khi nội dung, chữ, màu, chi tiết trắng, kích thước in và hướng artwork phù hợp; gần giống, khác chữ/màu/kích thước, lật gương không được gộp. Góc nhìn mockup xoay không tự chứng minh file in phải xoay. evidence_refs phải thuộc nguồn cung cấp; không bịa mapping khi chưa rõ. File gộp cần đọc hết mẫu/artboard, không giới hạn vào một phiếu hiện tại. blocked_parts chỉ ghi vị trí thật chưa có artwork riêng hoặc dùng chung được xác định; không ghi thiếu chỉ vì không có candidate riêng. Không đổi kích thước vector."""
 
+def _png_alpha_metrics(png_path):
+ try:
+  with Image.open(png_path) as im:
+   rgba=im.convert('RGBA')
+   w,h=rgba.size
+   alpha=rgba.getchannel('A')
+   amin,amax=alpha.getextrema()
+   raw=alpha.tobytes()
+   total=max(1,len(raw))
+   corners=[(0,0),(w-1,0),(0,h-1),(w-1,h-1)]
+   trans_corners=sum(1 for x,y in corners if rgba.getpixel((x,y))[3]==0)
+   return {
+    'alpha_min':int(amin),
+    'alpha_max':int(amax),
+    'transparent_pct':round(raw.count(0)*100.0/total,1),
+    'opaque_pct':round(raw.count(255)*100.0/total,1),
+    'transparent_corners':trans_corners,
+   }
+ except Exception:
+  return {}
+
+
 def _crop_rgba_preview_pet(b64_data):
  if not b64_data:return None
  try:
@@ -668,7 +690,7 @@ same_design chỉ đánh giá nội dung logo/chữ/nhân vật/phiên bản, kh
   for f in faces:
    identity=event_key('native-auto-face-v1',r['id'],f['side']);children.append(identity)
    payload={k:v for k,v in p.items() if k not in ('scan','auto_plan','auto_status','ai_calls','decision_summary')}
-   payload.update(scan_id=r['id'],side=f['side'],candidate_ids=f['candidate_ids'],candidates=f['candidates'],width_cm=f['width_cm'],note=artwork_note(f),font_warnings=scan.get('missing_fonts',[]),auto_selected=True,auto_face=f,deduplicated_faces=p.get('deduplicated_faces',[]))
+   payload.update(scan_id=r['id'],side=f['side'],candidate_ids=f['candidate_ids'],candidates=f['candidates'],width_cm=f['width_cm'],note=artwork_note(f),font_warnings=scan.get('missing_fonts',[]),auto_selected=True,auto_face=f,deduplicated_faces=p.get('deduplicated_faces',[]),archive_model=__import__('hub.pet_render',fromlist=['code_name']).code_name(p['asset']['name'].rsplit('.',1)[0]))
    if editable_faces:payload.update(editable_version_id=r['id'],editable_faces=editable_faces)
    from hub.manual_export import is_manual
    state='awaiting_owner' if is_manual(e.store,r['brief_id']) else 'render_queued'
@@ -734,21 +756,27 @@ def verify(e,r,p,context):
  source_parts+=selected_source_previews(json.loads(parent['payload'])['scan'],p['auto_face'])
  backgrounds=omitted_uniform_page_backgrounds(json.loads(parent['payload'])['scan'],p['auto_face'])
  if backgrounds:source_parts.append({'text':'SOURCE_BACKGROUND_GEOMETRY '+json.dumps(backgrounds)+'. Các PathItem này là mảng màu đồng nhất phủ toàn artboard, không được chọn. Không nhầm phần nền trang nhìn xuyên qua khoảng rỗng của chữ/viền thành một hình nền riêng nằm trong logo. Đối chiếu đúng các vector đã chọn; vẫn giữ nền màu thực sự thuộc artwork, không tự thêm mực vào khoảng trong suốt.'})
- parts=source_parts+[{'text':PARTIAL_POLICY+' Chỉ kiểm chứng AUTO SELECTION dưới đây; không yêu cầu các vị trí khác trong cùng maket có mặt trong PNG.'},{'text':'ALPHA TRIM GEOMETRY '+json.dumps(p.get('export_geometry',{}))},{'text':'AUTO SELECTION '+json.dumps(verification_face_metadata(p['auto_face']))},{'text':'actual_png — ACTUAL EXPORTED PNG on dark background, size: '+str(file['width_cm'])+' x '+str(file['height_cm'])},{'inline_data':{'mime_type':'image/png','data':base64.b64encode(image.read_bytes()).decode()}}]
+ parts=source_parts+[{'text':PARTIAL_POLICY+' Chỉ kiểm chứng AUTO SELECTION dưới đây; không yêu cầu các vị trí khác trong cùng maket có mặt trong PNG.'},{'text':'ALPHA TRIM GEOMETRY '+json.dumps(p.get('export_geometry',{}))},{'text':'AUTO SELECTION '+json.dumps(verification_face_metadata(p['auto_face']))}]
+ alpha_metrics=_png_alpha_metrics(folder/file['name'])
+ if alpha_metrics:
+  parts.append({'text':'ALPHA_VERIFIED_BY_CODE '+json.dumps(alpha_metrics,ensure_ascii=False)+' — Ảnh thực tế là RGBA có vùng trong suốt (alpha=0); nền màu xám đồng nhất #666666 (RGB 102,102,102) trong actual_png CHỈ LÀ NỀN HIỂN THỊ GIẢ LẬP để quan sát nét trắng, KHÔNG có trong file PNG thật.'})
+ parts.extend([{'text':'actual_png — ACTUAL EXPORTED PNG composited on synthetic #666666 grey backdrop (for viewing white ink; #666666 grey is transparent alpha=0 in real PNG), size: '+str(file['width_cm'])+' x '+str(file['height_cm'])},{'inline_data':{'mime_type':'image/png','data':base64.b64encode(image.read_bytes()).decode()}}])
  if p.get('deduplicated_faces') or (p.get('auto_face') or {}).get('merged_candidate_ids'):
   parts.append({'text':'DEDUPLICATED_PET_SUMMARY: '+json.dumps({'deduplicated_faces':p.get('deduplicated_faces',[]),'merged_candidate_ids':(p.get('auto_face') or {}).get('merged_candidate_ids',[])},ensure_ascii=False)+' — Code đã kiểm chứng và gộp các artwork PET trùng kích thước/hình ảnh từ các trang artboard khác vào một file duy nhất; không báo thiếu các trang trùng đã gộp, chỉ kiểm tra chất lượng và đủ chi tiết của PNG này.'})
  if abs(file['width_cm']-p['auto_face']['width_cm'])>.04 or abs(file['height_cm']-p['auto_face']['height_cm'])>.04:raise ValueError('PNG sai kích thước chuẩn ngoài dung sai 0,04cm; cần xuất lại')
+ backdrop_rule='PREVIEW_BACKDROP_RULE: Vùng nền xám đồng nhất #666666 (RGB 102,102,102) xung quanh/xuyên qua logo trong actual_png chỉ là nền hiển thị giả lập cho kênh trong suốt (alpha=0) đã được code kiểm chứng ở ALPHA_VERIFIED_BY_CODE; TUYỆT ĐỐI KHÔNG báo lỗi nền xám hay nền không mong muốn vì lớp hiển thị #666666 này. Chỉ báo lỗi nền khi vẫn còn mảng nền đục (opaque) không thuộc artwork từ file gốc. '
  is_explicit_size=(p.get('auto_face') or {}).get('basis')=='explicit'
  if is_explicit_size:
   verify_prompt=(
-   LOGO_FILL_POLICY
+   backdrop_rule
+   +LOGO_FILL_POLICY
    +' EXPLICIT_CUSTOMER_SIZE: Kích thước xuất của mặt này ('+str(file['width_cm'])+' × '+str(file['height_cm'])+' cm) đã được scale đồng tỷ lệ từ vector gốc theo đúng tin nhắn khách ('+', '.join((p.get('auto_face') or {}).get('dimension_refs') or [])+') '
    +'và code đã kiểm chứng PNG thực xuất sau cắt alpha khớp đúng trong dung sai 0,04 cm. Tuyệt đối KHÔNG báo lỗi chỉ vì kích thước xuất khác bounds vector gốc trên PDF/maket. '
    +'Kiểm tra độc lập GEOMETRY_VERIFIED_BY_CODE PNG thực xuất so với file gốc: Pass nếu đúng artwork/mẫu, đủ chữ và chi tiết trắng, không kèm nền túi, đường đo, chú thích, không cắt/méo. '
    +'PNG/TIFF không chứa cữ bố trí túi; không yêu cầu số lượng vì độc lập đơn ERP. Font thiếu ảnh hưởng chữ sống, sai phiên bản hoặc thiếu nét thì pass=false và nêu issues.'
   )
  else:
-  verify_prompt=NATIVE_POLICY+LOGO_FILL_POLICY+PET_REFERENCE_POLICY+' Kiểm tra độc lập GEOMETRY_VERIFIED_BY_CODE PNG thực xuất so với file gốc và kích thước đã xác nhận. Pass nếu đúng artwork/mẫu, đủ chữ và chi tiết trắng, không kèm nền túi, đường đo, chú thích, không cắt/méo. So sánh nội dung thực, không tin nhãn auto. Kích thước lấy từ bounds Illustrator; không suy từ maket. PNG/TIFF không chứa cữ bố trí túi. Không đánh giá hay cảnh báo cữ trên/dưới, đường may, co vải hoặc khổ tấm vải; các yếu tố này chỉ áp dụng JPG. Khổ A4 khác maket không tự đổi kích thước artwork đã xác nhận. Sai số render <=0.04cm là làm tròn pixel được phép. Chỉ sai artwork hoặc sai kích thước chuẩn ngoài dung sai mới chặn. Không tự thu A4. Font thiếu ảnh hưởng chữ sống, sai phiên bản, không chắc artwork thì pass=false và issues. Không yêu cầu số lượng vì độc lập đơn ERP.'
+  verify_prompt=backdrop_rule+NATIVE_POLICY+LOGO_FILL_POLICY+PET_REFERENCE_POLICY+' Kiểm tra độc lập GEOMETRY_VERIFIED_BY_CODE PNG thực xuất so với file gốc và kích thước đã xác nhận. Pass nếu đúng artwork/mẫu, đủ chữ và chi tiết trắng, không kèm nền túi, đường đo, chú thích, không cắt/méo. So sánh nội dung thực, không tin nhãn auto. Kích thước lấy từ bounds Illustrator; không suy từ maket. PNG/TIFF không chứa cữ bố trí túi. Không đánh giá hay cảnh báo cữ trên/dưới, đường may, co vải hoặc khổ tấm vải; các yếu tố này chỉ áp dụng JPG. Khổ A4 khác maket không tự đổi kích thước artwork đã xác nhận. Sai số render <=0.04cm là làm tròn pixel được phép. Chỉ sai artwork hoặc sai kích thước chuẩn ngoài dung sai mới chặn. Không tự thu A4. Font thiếu ảnh hưởng chữ sống, sai phiên bản, không chắc artwork thì pass=false và issues. Không yêu cầu số lượng vì độc lập đơn ERP.'
  result=ask_once(e,r,p,'png',verify_prompt,parts,{'type':'object','required':['pass','issues'],'properties':{'pass':{'type':'boolean'},'issues':{'type':'array','items':{'type':'string'}},'review_warnings':{'type':'array','items':{'type':'string'}}}})
  result=resolve(e,r,p,'png',result,parts,context['refs']+['actual_png'])
  result=dict(result);result['review_warnings']=[]

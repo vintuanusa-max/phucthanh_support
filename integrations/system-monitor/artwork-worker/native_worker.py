@@ -19,7 +19,7 @@ def sync_native(client,cfg):
    multi_editable=len(efaces)>1 and bool(re.fullmatch(r'[0-9a-f]{64}',evid))
    result=export(raw,job['asset']['name'],folder,job['candidates'],job['candidate_ids'],job['width_cm'],'artwork',save_ai=not multi_editable)
    root=Path(cfg['archive']['root']).resolve();group=job['asset']['relative_path'].replace('\\','/').split('/')[0]
-   model=ascii_model(job['asset']['name'].rsplit('.',1)[0])
+   model=ascii_model(job.get('archive_model') or job['asset']['name'].rsplit('.',1)[0])
    if multi_editable:
     dest=(fleet_archive(job,root/group/'DESIGNER'/model/'versions'/evid)/(model+'_EDITABLE.ai')).resolve()
     if root not in dest.parents:raise ValueError('Editable archive outside root')

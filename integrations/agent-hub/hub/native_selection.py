@@ -89,7 +89,8 @@ def submit(e,bid,data):
    if not math.isfinite(width) or not .1<=width<=160 or not 5<=len(note)<=3000:raise ValueError('Cần chiều ngang 0,1–160cm và ghi chú đối chiếu')
    side=str(data.get('side','front'))
    if side not in ['front','back','left','right','brim','label']+['position_'+str(i) for i in range(1,9)]:raise ValueError('Vị trí in không hợp lệ')
-   p.update(side=side,scan_id=scan['id'],candidates=chosen,candidate_ids=ids,width_cm=width,note=note,font_warnings=sp['scan'].get('missing_fonts',[]))
+   from hub.pet_render import code_name
+   p.update(side=side,scan_id=scan['id'],candidates=chosen,candidate_ids=ids,width_cm=width,note=note,font_warnings=sp['scan'].get('missing_fonts',[]),archive_model=code_name(asset['name'].rsplit('.',1)[0]))
    identity=event_key('native-plan-v1' if action=='native_plan' else 'native-export-v2',bid,sha,json.dumps(ids),str(width),side,note);state='awaiting_owner' if action=='native_plan' else 'render_queued'
   else:raise ValueError('Lệnh không hợp lệ')
   if d.execute('SELECT 1 FROM native_selections WHERE id=?',(identity,)).fetchone():return {'id':identity,'duplicate':True,'message':'Lượt này đã có, không xuất trùng'}
@@ -190,7 +191,7 @@ def _result(e,account,identity,data):
    plan['faces'][0]['usages']=p.get('auto_face',{}).get('usages',[])
    if p.get('artwork_usage_map'):plan['artwork_usage_map']=p['artwork_usage_map']
    if p.get('selection_recipe'):plan['selection_recipe']=p['selection_recipe']
-   pp={'rule_version':rule_version(rule_conf),'rule_snapshot':rule_conf['rules'],'source':dict(p),'brief_id':p['brief_id'],'archive_folder':p['asset']['relative_path'].replace('\\','/').split('/')[0],'conversation':p['conversation'],'private':True,'auto_rip':False,'plan':plan,'files':[info],'native_selection':identity,'verification':{'review_warnings':warnings}}
+   pp={'rule_version':rule_version(rule_conf),'rule_snapshot':rule_conf['rules'],'source':dict(p),'brief_id':p['brief_id'],'archive_folder':p['asset']['relative_path'].replace('\\','/').split('/')[0],'archive_model':p.get('archive_model') or code,'conversation':p['conversation'],'private':True,'auto_rip':False,'plan':plan,'files':[info],'native_selection':identity,'verification':{'review_warnings':warnings}}
    if p.get('auto_selected'):
     p['pending_pet']=pp;p['auto_status']='waiting_verify';state='png_check_queued'
    else:
