@@ -29,12 +29,12 @@ def declaration(name, description, props, required):
 S={'type':'STRING'}
 TOOLS=[
  declaration('handoff_design_sample','Stage a source-bound sample/redraw or design-file export request for existing internal design pipeline. Not ERP, no public send. Use for logo followed by lam mau/len mau; also production slips plus design files. Can accompany an order proposal.',{'source_message_ids':{'type':'ARRAY','items':S},'reason':S},['source_message_ids','reason']),
- declaration('handoff_print_approval','Reconcile customer print approval with existing Hub approval flow; never sends directly or creates ERP.',{'source_message_ids':{'type':'ARRAY','items':S},'reason':S},['source_message_ids','reason']),
+ declaration('handoff_print_approval','Reconcile customer print approval with existing Hub approval flow; never sends directly or creates ERP.',{'source_message_ids':{'type':'ARRAY','items':S,'description':'Chỉ ID tin nhắn xác nhận in của khách hàng (role=customer) trong batch hiện tại; KHÔNG đưa ID ảnh mẫu hoặc tin nhắn của nhân viên.'},'reason':S},['source_message_ids','reason']),
  declaration('lookup_print_price','Read only approved pricing rows from the company workbook; never invent rates.',{'service':S},['service']),
  declaration('prepare_print_quote','Verify customer quote request and dimensions, calculate from workbook, then save internal preview. Missing data asks one private question; ambiguous rates require staff. Never creates ERP.',{'rule':{'type':'STRING','enum':['pet_meter','transfer_meter','pet_area','transfer_hat_child','transfer_hat_adult','pet_finished_hat','transfer_bag','cut_pet_meter','laser_panel','laser_perimeter','canavi']},'width_cm':{'type':'NUMBER'},'height_cm':{'type':'NUMBER'},'quantity':{'type':'NUMBER'},'quantity_unit':{'type':'STRING','enum':['meter','piece']},'shape':{'type':'STRING','enum':['rectangle','other']},'source_message_ids':{'type':'ARRAY','items':S}},['rule','source_message_ids']),
  declaration('get_order_status','Read live order for the mapped customer only. Phone is not authorization.',{'order_id':S,'phone':S},['order_id']),
  declaration('propose_order_draft','Save internal proposal only, NOT a real ERP order. Do not guess quantity.',
-   {'items':{'type':'ARRAY','items':{'type':'OBJECT','properties':{'print_position_group':{'type':'STRING','nullable':True},'ma_san_pham':{'type':'STRING','nullable':True},'so_luong':{'type':'NUMBER'},'ten_don_hang':{'type':'STRING','nullable':True,'description':'Với phiếu lệnh sản xuất: BẮT BUỘC điền nguyên văn ô "Mã Sản phẩm" trên phiếu (ví dụ TB3VB-TRUOO.11, HN1VB-JC.11, GV2VB-HHG.11, HN2VB-HOANGTRA.11-MẪU); TUYỆT ĐỐI KHÔNG điền ô "Tên sản phẩm" (như "Túi TRUOO", "TÚI JC", "Túi vải canvas"). Ô "Tên sản phẩm" ghi vào ten_mau. Không ghép chất liệu hay vị trí in; mọi dòng cùng đơn dùng CHÍNH XÁC cùng một ten_don_hang; chỉ để null nếu ô Mã Sản phẩm trên phiếu bị mờ/trống.'},'ten_mau':S,'ghi_chu_mau_do':S},'required':['ma_san_pham','so_luong']}},'reference_message_ids':{'type':'ARRAY','items':S},'history_binding':{'type':'OBJECT','properties':{k:S for k in ('current_message_id','current_quote','reference_message_id','reference_quote','reason')}},'fabric':S,'sample_flag':{'type':'BOOLEAN'},'source_message_ids':{'type':'ARRAY','items':S}},['items','source_message_ids']),
+   {'items':{'type':'ARRAY','items':{'type':'OBJECT','properties':{'print_position_group':{'type':'STRING','nullable':True},'ma_san_pham':{'type':'STRING','nullable':True},'so_luong':{'type':'NUMBER'},'ten_don_hang':{'type':'STRING','nullable':True,'description':'Với phiếu lệnh sản xuất: BẮT BUỘC điền nguyên văn ô "Mã Sản phẩm" trên phiếu (ví dụ TB3VB-TRUOO.11, HN1VB-JC.11, GV2VB-HHG.11, HN2VB-HOANGTRA.11-MẪU); TUYỆT ĐỐI KHÔNG điền ô "Tên sản phẩm" (như "Túi TRUOO", "TÚI JC", "Túi vải canvas"). Ô "Tên sản phẩm" ghi vào ten_mau. Không ghép chất liệu hay vị trí in; mọi dòng cùng đơn dùng CHÍNH XÁC cùng một ten_don_hang; chỉ để null nếu ô Mã Sản phẩm trên phiếu bị mờ/trống.'},'ten_mau':S,'ghi_chu_mau_do':S},'required':['ma_san_pham','so_luong']}},'reference_message_ids':{'type':'ARRAY','items':S},'history_binding':{'type':'OBJECT','properties':{k:S for k in ('current_message_id','current_quote','reference_message_id','reference_quote','reason')}},'fabric':S,'sample_flag':{'type':'BOOLEAN'},'source_message_ids':{'type':'ARRAY','items':S,'description':'Chỉ các ID tin nhắn thuộc batch hiện tại; KHÔNG đưa ID tin cũ hay quoted_image.message_id (nguồn lịch sử ghi vào reference_message_ids).'}},['items','source_message_ids']),
  declaration('submit_design_revision','Queue a verified customer design revision to internal File In through bot101, with exact NAS image links. Independent of ERP; never edits files or approves printing.',{'request_message_ids':{'type':'ARRAY','items':S},'image_message_ids':{'type':'ARRAY','items':S},'customer_quote':S,'change_spec':S},['request_message_ids','image_message_ids','customer_quote','change_spec']),
  declaration('inspect_material','Read staff reports of customer fabric in this group; not ERP inventory. Reports may be stale or conflicting; never infer a current balance.',{'material_type':S,'color':S},['material_type']),
  declaration('request_customer_clarification','Ask one concise question about missing information. Human takeover prevents public sending.',{'missing_fields':{'type':'ARRAY','items':S},'friendly_question':S},['missing_fields','friendly_question']),
@@ -51,7 +51,12 @@ def model_step_once(settings, contents):
         r.raise_for_status()
     value=r.json();candidates=value.get('candidates') or [];candidate=candidates[0] if candidates else {}
     content=candidate.get('content')
-    if not isinstance(content,dict) or not content.get('parts'):
+    parts=content.get('parts') if isinstance(content,dict) else None
+    has_payload=isinstance(parts,list) and any(
+        isinstance(p,dict) and ('functionCall' in p or (not p.get('thought') and str(p.get('text','')).strip()))
+        for p in parts
+    )
+    if not has_payload:
         reason=str(candidate.get('finishReason') or value.get('promptFeedback',{}).get('blockReason') or 'EMPTY_CONTENT')[:100]
         raise ValueError('GEMINI_EMPTY_CONTENT: '+reason)
     return content
@@ -66,8 +71,9 @@ def structured_step(settings, contents):
         r=usage_post(client,settings,'agent:structured_fallback','https://generativelanguage.googleapis.com/v1beta/models/'+__import__('hub.execution_models',fromlist=['select']).select(settings,'analysis')+':generateContent',headers={'x-goog-api-key':settings.gemini_key},json={'systemInstruction':{'parts':[{'text':system}]},'contents':contents,'generationConfig':{'temperature':0,'responseMimeType':'application/json','responseSchema':schema}})
         r.raise_for_status()
     candidates=r.json().get('candidates') or []
-    if not candidates or not candidates[0].get('content'):raise ValueError('GEMINI_STRUCTURED_EMPTY: '+str(candidates[0].get('finishReason') if candidates else 'no candidate'))
-    value=json.loads(''.join(p.get('text','') for p in candidates[0]['content']['parts'] if not p.get('thought')))
+    content=candidates[0].get('content') if candidates else None
+    if not isinstance(content,dict) or not content.get('parts'):raise ValueError('GEMINI_STRUCTURED_EMPTY: '+str(candidates[0].get('finishReason') if candidates else 'no candidate'))
+    value=json.loads(''.join(p.get('text','') for p in content['parts'] if not p.get('thought')))
     calls=value.get('calls')
     if not isinstance(calls,list) or len(calls)>3:raise ValueError('Structured tool count invalid')
     parts=[]
@@ -85,7 +91,8 @@ def model_step(settings, contents):
         try:return model_step_once(settings,contents)
         except ValueError as exc:
             if 'MALFORMED_FUNCTION_CALL' in str(exc):return structured_step(settings,contents)
-            if attempt or not str(exc).startswith('GEMINI_EMPTY_CONTENT:') or any(x in str(exc) for x in ('SAFETY','BLOCK','PROHIBITED')):raise
+            if not str(exc).startswith('GEMINI_EMPTY_CONTENT:') or any(x in str(exc) for x in ('SAFETY','BLOCK','PROHIBITED')):raise
+            if attempt:return structured_step(settings,contents)
     raise ValueError('Gemini response unavailable')
 
 
@@ -435,41 +442,59 @@ class AgentLoop:
                         try:
                             result=self.execute(run,name,args,context)
                         except ValueError as exc:
+                            err_text = str(exc)
                             issues = getattr(exc, 'verification', {}).get('issues') or []
                             source_ids = set(args.get('source_message_ids', []))
-                            def _name_issue(issue):
-                                return (
-                                    isinstance(issue, dict)
-                                    and re.fullmatch(r'(?:items(?:\[\d+\]|\.\d+)?\.)?ten_don_hang', str(issue.get('field') or ''))
-                                    and (not issue.get('source_message_ids') or source_ids == set(issue.get('source_message_ids') or []))
-                                )
-                            def _note_issue(issue):
-                                return (
-                                    isinstance(issue, dict)
-                                    and issue.get('code') == 'missing_information'
-                                    and re.fullmatch(r'items(?:\[\d+\]|\.\d+)?\.ghi_chu_mau_do', str(issue.get('field')))
-                                    and source_ids == set(issue.get('source_message_ids') or [])
-                                )
-                            name_only = bool(issues) and all(_name_issue(issue) for issue in issues)
-                            note_only = bool(issues) and all(_note_issue(issue) for issue in issues)
-                            both_only = bool(issues) and not name_only and not note_only and all(_name_issue(issue) or _note_issue(issue) for issue in issues)
-                            already_name = any(t.get('result', {}).get('state') == 'repair_slip_order_name' for t in trace)
-                            already_note = any(t.get('result', {}).get('state') == 'repair_slip_note' for t in trace)
-                            already_both = any(t.get('result', {}).get('state') == 'repair_slip_fields' for t in trace)
-                            if name == 'propose_order_draft' and context.get('canavi_slip_images') and len(source_ids) == 1:
-                                if name_only and not already_name:
-                                    result = {'state':'repair_slip_order_name','issues':issues,
-                                              'instruction':'Đọc lại chính xác ô "Mã Sản phẩm" trên ảnh phiếu lệnh (ví dụ TB3VB-TRUOO.11, HN1VB-JC.11) và điền nguyên văn vào ten_don_hang cho TẤT CẢ các dòng; tuyệt đối không lấy ô "Tên sản phẩm" đưa vào ten_don_hang. Giữ nguyên nguồn, số lượng và vị trí rồi gọi lại propose_order_draft.'}
-                                elif note_only and not already_note:
-                                    result = {'state':'repair_slip_note','issues':issues,
-                                              'instruction':'Đọc lại ảnh phiếu gốc, bổ sung đúng ghi chú kỹ thuật cho từng dòng liên quan rồi gọi lại propose_order_draft. Giữ nguyên nguồn, số lượng và vị trí. Không dùng kích thước vải làm khổ hình in.'}
-                                elif both_only and not already_both:
-                                    result = {'state':'repair_slip_fields','issues':issues,
-                                              'instruction':'Đọc lại ảnh phiếu gốc: sửa ten_don_hang thành đúng nguyên văn ô "Mã Sản phẩm" cho TẤT CẢ các dòng (không dùng "Tên sản phẩm") và bổ sung ghi chú kỹ thuật còn thiếu, rồi gọi lại propose_order_draft. Giữ nguyên nguồn, số lượng và vị trí.'}
+                            already_draft_src = any(t.get('result', {}).get('state') == 'repair_draft_source_ids' for t in trace)
+                            already_appr_src = any(t.get('result', {}).get('state') == 'repair_approval_source_ids' for t in trace)
+                            if name == 'propose_order_draft' and err_text.startswith('SOURCE_BATCH:') and not already_draft_src:
+                                result = {
+                                    'state': 'repair_draft_source_ids',
+                                    'error': err_text,
+                                    'valid_batch_message_ids': [m['message_id'] for m in context['batch']],
+                                    'instruction': 'source_message_ids chỉ được chứa ID thuộc valid_batch_message_ids; không đưa ID lịch sử hoặc quoted_image.message_id vào source_message_ids (có thể ghi vào reference_message_ids). Gọi lại propose_order_draft với source_message_ids hợp lệ.',
+                                }
+                            elif name == 'handoff_print_approval' and err_text.startswith('APPROVAL_SOURCE:') and not already_appr_src:
+                                result = {
+                                    'state': 'repair_approval_source_ids',
+                                    'error': err_text,
+                                    'valid_customer_message_ids': [m['message_id'] for m in context['batch'] if m.get('role') == 'customer'],
+                                    'instruction': 'source_message_ids của handoff_print_approval chỉ được chứa ID tin nhắn xác nhận của khách hàng trong batch (valid_customer_message_ids); không đưa ID ảnh hoặc tin nhắn của nhân viên. Gọi lại handoff_print_approval chỉ với ID xác nhận của khách, hoặc bỏ qua nếu không có tin xác nhận từ khách.',
+                                }
+                            else:
+                                def _name_issue(issue):
+                                    return (
+                                        isinstance(issue, dict)
+                                        and re.fullmatch(r'(?:items(?:\[\d+\]|\.\d+)?\.)?ten_don_hang', str(issue.get('field') or ''))
+                                        and (not issue.get('source_message_ids') or source_ids == set(issue.get('source_message_ids') or []))
+                                    )
+                                def _note_issue(issue):
+                                    return (
+                                        isinstance(issue, dict)
+                                        and issue.get('code') == 'missing_information'
+                                        and re.fullmatch(r'items(?:\[\d+\]|\.\d+)?\.ghi_chu_mau_do', str(issue.get('field')))
+                                        and source_ids == set(issue.get('source_message_ids') or [])
+                                    )
+                                name_only = bool(issues) and all(_name_issue(issue) for issue in issues)
+                                note_only = bool(issues) and all(_note_issue(issue) for issue in issues)
+                                both_only = bool(issues) and not name_only and not note_only and all(_name_issue(issue) or _note_issue(issue) for issue in issues)
+                                already_name = any(t.get('result', {}).get('state') == 'repair_slip_order_name' for t in trace)
+                                already_note = any(t.get('result', {}).get('state') == 'repair_slip_note' for t in trace)
+                                already_both = any(t.get('result', {}).get('state') == 'repair_slip_fields' for t in trace)
+                                if name == 'propose_order_draft' and context.get('canavi_slip_images') and len(source_ids) == 1:
+                                    if name_only and not already_name:
+                                        result = {'state':'repair_slip_order_name','issues':issues,
+                                                  'instruction':'Đọc lại chính xác ô "Mã Sản phẩm" trên ảnh phiếu lệnh (ví dụ TB3VB-TRUOO.11, HN1VB-JC.11) và điền nguyên văn vào ten_don_hang cho TẤT CẢ các dòng; tuyệt đối không lấy ô "Tên sản phẩm" đưa vào ten_don_hang. Giữ nguyên nguồn, số lượng và vị trí rồi gọi lại propose_order_draft.'}
+                                    elif note_only and not already_note:
+                                        result = {'state':'repair_slip_note','issues':issues,
+                                                  'instruction':'Đọc lại ảnh phiếu gốc, bổ sung đúng ghi chú kỹ thuật cho từng dòng liên quan rồi gọi lại propose_order_draft. Giữ nguyên nguồn, số lượng và vị trí. Không dùng kích thước vải làm khổ hình in.'}
+                                    elif both_only and not already_both:
+                                        result = {'state':'repair_slip_fields','issues':issues,
+                                                  'instruction':'Đọc lại ảnh phiếu gốc: sửa ten_don_hang thành đúng nguyên văn ô "Mã Sản phẩm" cho TẤT CẢ các dòng (không dùng "Tên sản phẩm") và bổ sung ghi chú kỹ thuật còn thiếu, rồi gọi lại propose_order_draft. Giữ nguyên nguồn, số lượng và vị trí.'}
+                                    else:
+                                        raise
                                 else:
                                     raise
-                            else:
-                                raise
                         with self.store.db() as db:db.execute("UPDATE agent_actions SET state='done',result=? WHERE id=?",(json.dumps(result,ensure_ascii=False),identity))
                     trace.append({'tool':name,'result':result})
                     responses.append({'functionResponse':{'name':name,'response':result}})
