@@ -42,12 +42,22 @@ def sender_key(message):
     return message.get("sender_id") or key(message["sender"])
 
 
+def _parse_number(value):
+    return Decimal(
+        value.replace(".", "")
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", value)
+        else value.replace(",", ".")
+    )
+
+
 def piece_quantities(text):
     values = re.findall(r"(?<![\w.])(\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?)\s*(?:c\b|cái\b|chiếc\b|áo\b|nón\b|tấm\b|bộ\b|pet\b)", text, re.I)
-    return {
-        Decimal(v.replace(".", "") if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", v) else v.replace(",", "."))
-        for v in values
-    }
+    return {_parse_number(v) for v in values}
+
+
+def meter_quantities(text):
+    values = re.findall(r"(?<![\w.])(\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?)\s*(?:mét|met|m)(?![\w²2])", text, re.I)
+    return {_parse_number(v) for v in values}
 
 
 class OrderIntake:
@@ -767,6 +777,7 @@ class OrderIntake:
             }
             explicit_pieces = piece_quantities(text)
             numbers.update(explicit_pieces)
+            numbers.update(meter_quantities(text))
             if id(line) in meter_mapped or (is_vemau and line.so_luong == Decimal("2")):numbers.add(line.so_luong)
             if (explicit_pieces and id(line) not in meter_mapped and not (is_vemau and line.so_luong == Decimal("2")) and line.so_luong not in explicit_pieces) or (
                 not images and line.so_luong not in numbers

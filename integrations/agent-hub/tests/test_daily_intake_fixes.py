@@ -1,3 +1,4 @@
+from decimal import Decimal
 import json
 import time
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ import pytest
 
 from hub.agent_loop import model_step, model_step_once
 from hub.design_revision_notices import validate as validate_revision
+from hub.order_intake import meter_quantities
 from test_agent_order_dispatch_state import _capture_settled, _enable_agentic
 from test_order_intake import intake, rows
 from test_trial_images import IMAGE
@@ -195,3 +197,80 @@ def test_design_revision_validate_rejects_paraphrased_quote():
             },
             context,
         )
+
+
+def test_meter_quantities_extracts_attached_meters_and_excludes_dimensions():
+    assert meter_quantities("[File Zalo: Grap bên anh gia vải in cho anh mỗi loại 8m Tuấn nhé = 16m .]") == {
+        Decimal("8"),
+        Decimal("16"),
+    }
+    assert meter_quantities("in 4,5m và 4.5 mét và 1.000m") == {
+        Decimal("4.5"),
+        Decimal("1000"),
+    }
+    assert meter_quantities("khổ 30cm dài 100mm diện tích 4m2 4m² 30x40m mẫu 10mẫu") == set()
+
+
+def test_auto_order_dispatch_accepts_attached_meter_quantities(intake):
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    _capture_settled(
+        store,
+        "m_meter",
+        text="[File Zalo: Grap bên anh gia vải in cho anh mỗi loại 8m Tuấn nhé = 16m .]",
+    )
+    call = {
+        "role": "model",
+        "parts": [
+            {
+                "functionCall": {
+                    "name": "propose_order_draft",
+                    "args": {
+                        "items": [
+                            {"ma_san_pham": None, "ten_mau": "", "so_luong": 8, "ghi_chu_mau_do": "mỗi loại 8m"},
+                            {"ma_san_pham": None, "ten_mau": "", "so_luong": 8, "ghi_chu_mau_do": "mỗi loại 8m"},
+                        ],
+                        "fabric": "vải",
+                        "source_message_ids": ["m_meter"],
+                    },
+                }
+            }
+        ],
+    }
+    with patch("hub.agent_loop.model_step", side_effect=[call]), patch("hub.agent_loop.verify_action"):
+        assert engine.order_intake.poll()
+
+    all_rows = rows(store)
+    child = [r for r in all_rows if r["id"] != json.loads(r["payload"]).get("model_parent") and json.loads(r["payload"]).get("proposal_parent")]
+    assert len(child) == 1
+    assert child[0]["state"] == "awaiting_evidence", child[0]["result"]
+    assert not engine.erp.calls
+
+
+def test_auto_order_dispatch_still_rejects_unmatched_quantity_and_piece_mismatch(intake):
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    _capture_settled(store, "m_bad", text="in 10 cái, khổ 1.5m")
+    call = {
+        "role": "model",
+        "parts": [
+            {
+                "functionCall": {
+                    "name": "propose_order_draft",
+                    "args": {
+                        "items": [{"ma_san_pham": None, "ten_mau": "", "so_luong": 1.5, "ghi_chu_mau_do": ""}],
+                        "source_message_ids": ["m_bad"],
+                    },
+                }
+            }
+        ],
+    }
+    with patch("hub.agent_loop.model_step", side_effect=[call]), patch("hub.agent_loop.verify_action"):
+        assert engine.order_intake.poll()
+
+    all_rows = rows(store)
+    child = [r for r in all_rows if json.loads(r["payload"]).get("proposal_parent")]
+    assert len(child) == 1
+    assert child[0]["state"] == "review"
+    assert "Số lượng không xuất hiện trong tin nguồn" in json.loads(child[0]["result"])["reason"]
+    assert not engine.erp.calls
