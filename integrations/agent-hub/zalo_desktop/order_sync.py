@@ -59,10 +59,28 @@ def synchronize(reader):
         result = save_document(messages, job["reference"], reader.cfg["archive"]["root"], prepared=prepared)
         image = erp_evidence_png(result)
         payload = {**result, "image_base64": base64.b64encode(image).decode()}
-        reader.http.post(prefix + "/order-evidence/" + job["id"], json=payload).raise_for_status()
     except Exception as exc:
-        err = "EvidenceRejected422" if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422 else type(exc).__name__
         reader.http.post(
-            prefix + "/order-evidence/" + job["id"], json={"error": err}
+            prefix + "/order-evidence/" + job["id"], json={"error": type(exc).__name__}
         ).raise_for_status()
         raise
+    post_url = prefix + "/order-evidence/" + job["id"]
+    for attempt in range(2):
+        try:
+            reader.http.post(
+                post_url,
+                json=payload,
+                headers={"Connection": "close"},
+                timeout=60,
+            ).raise_for_status()
+            return
+        except httpx.TransportError:
+            if attempt == 0:
+                continue
+            raise
+        except Exception as exc:
+            err = "EvidenceRejected422" if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422 else type(exc).__name__
+            reader.http.post(
+                post_url, json={"error": err}, headers={"Connection": "close"}
+            ).raise_for_status()
+            raise

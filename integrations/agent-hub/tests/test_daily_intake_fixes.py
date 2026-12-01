@@ -782,3 +782,79 @@ def test_uncovered_quantities_ignores_zalo_file_wrapper_tokens(intake):
     orders = json.loads(r["payload"])["orders"]
     assert len(orders) == 6
     assert all(o["ma_san_pham"] == "MET" and o["so_luong"] == "1" for o in orders)
+
+
+def test_order_sync_retries_transport_error_on_evidence_upload(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import httpx
+
+    order_sync, slip_sync, order_screenshot = _load_live_zalo_modules("order_sync", "slip_sync", "order_screenshot")
+
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text("{}", encoding="utf-8")
+
+    def _run_case(post_effects):
+        posts = []
+
+        class _FakeResponse:
+            def __init__(self, status_code, body=None, url="http://hub/test"):
+                self.status_code = status_code
+                self._body = body or {}
+                self.request = httpx.Request("POST", url)
+
+            def json(self):
+                return self._body
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise httpx.HTTPStatusError("err", request=self.request, response=self)
+
+        class _FakeHTTP:
+            def post(self, url, **kwargs):
+                posts.append((url, kwargs))
+                if "/order-policy" in url:
+                    return _FakeResponse(200, {"scope": {"enabled_after": 1}}, url=url)
+                nxt = post_effects.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return _FakeResponse(nxt, {}, url=url)
+
+            def get(self, url, **kwargs):
+                return _FakeResponse(
+                    200,
+                    {"job": {"id": "run-ev-1", "reference": "INTAKE-run", "messages": [{"message_id": "m1"}]}},
+                    url=url,
+                )
+
+        reader = SimpleNamespace(
+            cfg={"account": "zalo-personal-1", "order_policy_file": str(policy_file), "archive": {"root": str(tmp_path)}},
+            home=tmp_path,
+            http=_FakeHTTP(),
+            last_order_sync=0,
+        )
+        with patch.dict(sys.modules, {"zalo_desktop.slip_sync": slip_sync, "zalo_desktop.order_screenshot": order_screenshot}):
+            with monkeypatch.context() as mp:
+                mp.setattr(slip_sync, "synchronize", lambda r: None)
+                mp.setattr(order_screenshot, "prepare", lambda msgs, jid, root, state: (msgs, True))
+                mp.setattr(order_sync, "save_document", lambda msgs, ref, root, prepared=False: {"directory": str(tmp_path), "pages": [], "source_message_ids": ["m1"]})
+                mp.setattr(order_sync, "erp_evidence_png", lambda res: b"\x89PNG\r\n\x1a\nfakepngIEND")
+                order_sync.synchronize(reader)
+        return [p for p in posts if "/order-evidence/" in p[0]]
+
+    # 1) RemoteProtocolError once -> retries with Connection: close and timeout=60, succeeds without reporting error
+    ev_posts = _run_case([httpx.RemoteProtocolError("stale socket"), 200])
+    assert len(ev_posts) == 2
+    assert all(p[1].get("headers") == {"Connection": "close"} and p[1].get("timeout") == 60 for p in ev_posts)
+    assert all("error" not in p[1].get("json", {}) for p in ev_posts)
+
+    # 2) Persistent TransportError -> raises without sending {"error": ...} to Hub
+    with pytest.raises(httpx.ReadTimeout):
+        _run_case([httpx.ReadTimeout("timeout1"), httpx.ReadTimeout("timeout2")])
+
+    # 3) HTTP 422 -> sends {"error": "EvidenceRejected422"}
+    ev422 = None
+    try:
+        _run_case([422, 200])
+    except httpx.HTTPStatusError:
+        pass
