@@ -109,15 +109,16 @@ def verify_action(settings, context, name, args):
     with httpx.Client(timeout=30,trust_env=False) as client:
         r=usage_post(client, settings, 'verify', 'https://generativelanguage.googleapis.com/v1beta/models/'+__import__('hub.execution_models',fromlist=['select']).select(settings,'analysis')+':generateContent',
           headers={'x-goog-api-key':settings.gemini_key},json={
-           'systemInstruction':{'parts':[{'text':IMAGE_QUANTITY_RULES + REVISION_GUIDANCE + __import__('hub.execution_prompts',fromlist=['prompt']).prompt(settings,'verify') + ' QUY TẮC CHỦ XƯỞNG: ngay_giao_hang không bắt buộc. Đề xuất null/để trống ngày giao không phải lỗi, kể cả ảnh có ngày hoặc khoảng ngày chưa chuẩn hóa. Không đoán ngày. Chỉ chặn ngày khi đề xuất có ngày sai nguồn. Khách ghi rõ số loại/số màu và lượng mỗi loại thì lấy theo lời khách. Số ảnh không phải số mẫu; ảnh có thể là mặt khác, chi tiết hoặc ảnh tham khảo. Không từ chối lên đơn chỉ vì số ảnh khác số loại, chưa xác minh mẫu hoặc chưa ánh xạ từng ảnh vào từng dòng. Giữ toàn bộ ảnh nguồn của đúng yêu cầu. Đề xuất đang review/chưa ghi ERP không phải đơn đã tạo; chống trùng nguồn do code đối soát.' + canavi_verify}]},
+           'systemInstruction':{'parts':[{'text':IMAGE_QUANTITY_RULES + REVISION_GUIDANCE + __import__('hub.execution_prompts',fromlist=['prompt']).prompt(settings,'verify') + ' QUY TẮC CHỦ XƯỞNG: ngay_giao_hang không bắt buộc. Đề xuất null/để trống ngày giao không phải lỗi, kể cả ảnh có ngày hoặc khoảng ngày chưa chuẩn hóa. Không đoán ngày. Chỉ chặn ngày khi đề xuất có ngày sai nguồn. Khách ghi rõ số loại/số màu và lượng mỗi loại thì lấy theo lời khách. Số ảnh không phải số mẫu; ảnh có thể là mặt khác, chi tiết hoặc ảnh tham khảo. Không từ chối lên đơn chỉ vì số ảnh khác số loại, chưa xác minh mẫu hoặc chưa ánh xạ từng ảnh vào từng dòng. Giữ toàn bộ ảnh nguồn của đúng yêu cầu. Đề xuất đang review/chưa ghi ERP không phải đơn đã tạo; chống trùng nguồn do code đối soát. QUY TẮC CHẤT LIỆU VẢI: Riêng khách AN NGUYÊN (g5402324928935037742) và chữ "vải" chung chung trong tên file, chất liệu vải không bắt buộc phải ghi vào ghi_chu_mau_do để lên đơn ERP; không từ chối đề xuất đơn chỉ vì thiếu ghi chú chất liệu vải.' + canavi_verify}]},
            'contents':[{'role':'user','parts':[{'text':json.dumps({'context':{k:v for k,v in context.items() if k!='verification_images'},'tool':name,'proposal':args},ensure_ascii=False)}]+[{'inline_data':i} for i in context.get('verification_images',[])]}],
            'generationConfig':{'temperature':0,'responseMimeType':'application/json'}})
         r.raise_for_status()
     value=json.loads(''.join(p.get('text','') for p in r.json()['candidates'][0]['content']['parts'] if not p.get('thought')))
     from hub.prompt_contract import check_verdict
     if name=='propose_order_draft':
-        from hub.prompt_contract import optional_delivery_verdict
+        from hub.prompt_contract import optional_delivery_verdict, optional_fabric_verdict
         value=optional_delivery_verdict(value,args)
+        value=optional_fabric_verdict(value,args,context)
     try:return check_verdict(value)
     except ValueError as exc:
         exc.verification={k:value.get(k) for k in ('approved','reason','issues')} if isinstance(value,dict) else {'approved':False,'reason':'Invalid response'}
@@ -481,6 +482,7 @@ class AgentLoop:
                                 already_name = any(t.get('result', {}).get('state') == 'repair_slip_order_name' for t in trace)
                                 already_note = any(t.get('result', {}).get('state') == 'repair_slip_note' for t in trace)
                                 already_both = any(t.get('result', {}).get('state') == 'repair_slip_fields' for t in trace)
+                                already_verify_repair = any(t.get('result', {}).get('state') == 'repair_proposal_from_verifier' for t in trace)
                                 if name == 'propose_order_draft' and context.get('canavi_slip_images') and len(source_ids) == 1:
                                     if name_only and not already_name:
                                         result = {'state':'repair_slip_order_name','issues':issues,
@@ -493,6 +495,16 @@ class AgentLoop:
                                                   'instruction':'Đọc lại ảnh phiếu gốc: sửa ten_don_hang thành đúng nguyên văn ô "Mã Sản phẩm" cho TẤT CẢ các dòng (không dùng "Tên sản phẩm") và bổ sung ghi chú kỹ thuật còn thiếu, rồi gọi lại propose_order_draft. Giữ nguyên nguồn, số lượng và vị trí.'}
                                     else:
                                         raise
+                                elif name == 'propose_order_draft' and err_text.startswith('VERIFY_REJECTED:') and bool(issues) and not already_verify_repair:
+                                    result = {
+                                        'state': 'repair_proposal_from_verifier',
+                                        'reason': getattr(exc, 'verification', {}).get('reason', err_text),
+                                        'issues': issues,
+                                        'instruction': (
+                                            'Bộ kiểm chứng phát hiện đề xuất propose_order_draft còn thiếu/sai so với tin nguồn (xem issues). '
+                                            'Hãy sửa đề xuất, bổ sung đầy đủ các dòng sản phẩm, số lượng và ghi chú đúng theo tin gốc trong batch hiện tại (không bịa ngoài nguồn) rồi gọi lại propose_order_draft một lần.'
+                                        ),
+                                    }
                                 else:
                                     raise
                         with self.store.db() as db:db.execute("UPDATE agent_actions SET state='done',result=? WHERE id=?",(json.dumps(result,ensure_ascii=False),identity))

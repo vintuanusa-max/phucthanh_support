@@ -492,3 +492,247 @@ def test_original_pdf_export_skips_image_streams_during_icc_scan(tmp_path):
         res = mod.export(job, pdf_path, out_dir)
     assert res["report"]["original_pdf_verified"] is True
     assert res["report"]["panels"][0]["mode"] == "CMYK"
+
+
+def _load_live_zalo_modules(*subnames):
+    import importlib
+    import sys
+    from pathlib import Path
+
+    zcode = Path(r"C:\Users\Admin\AppData\Local\PhucThanh\ZaloDesktopReader\code")
+    if not zcode.is_dir():
+        zcode = Path(__file__).resolve().parents[4] / "phucthanh_support" / "integrations" / "agent-hub"
+    saved = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "zalo_desktop" or k.startswith("zalo_desktop.")}
+    sys.path.insert(0, str(zcode))
+    try:
+        return [importlib.import_module("zalo_desktop." + sub) for sub in subnames]
+    finally:
+        sys.path.remove(str(zcode))
+        for k in list(sys.modules):
+            if k == "zalo_desktop" or k.startswith("zalo_desktop."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved)
+
+
+def test_zalo_order_sync_preserves_scope_on_error_and_reader_waits_for_scope(tmp_path):
+    codec_mod, order_sync_mod, reader_mod, slip_sync_mod = _load_live_zalo_modules("codec", "order_sync", "reader", "slip_sync")
+    SnapshotError = codec_mod.SnapshotError
+    synchronize = order_sync_mod.synchronize
+    zalo_capture = reader_mod.capture
+
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps({"zalo_internal_members": ["NV"], "zalo_contact_rules": []}), encoding="utf-8")
+    home = tmp_path / "state"
+    home.mkdir()
+
+    class FakeResp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    class FakeHttp:
+        def __init__(self):
+            self.fail = False
+
+        def post(self, path, json=None):
+            if self.fail:
+                raise RuntimeError("hub down")
+            return FakeResp({"scope": {"enabled_after": 100}})
+
+        def get(self, path):
+            return FakeResp({"job": None})
+
+    reader = SimpleNamespace(
+        home=home,
+        cfg={"account": "zalo-personal-1", "order_policy_file": str(policy_file)},
+        http=FakeHttp(),
+    )
+    with patch.object(slip_sync_mod, "synchronize"):
+        # Ensure order_sync uses our loaded slip_sync_mod cleanly.
+        import sys
+        with patch.dict(sys.modules, {"zalo_desktop.slip_sync": slip_sync_mod}):
+            synchronize(reader)
+    assert reader.cfg["order_intake"] == {"enabled_after": 100}
+    assert (home / "order-scope.json").is_file()
+
+    # Transient Hub failure must NOT erase order_policy or order_intake.
+    reader.last_order_sync = 0
+    reader.http.fail = True
+    with pytest.raises(RuntimeError, match="hub down"):
+        synchronize(reader)
+    assert reader.cfg["order_intake"] == {"enabled_after": 100}
+    assert "order_policy" in reader.cfg
+
+    # Fresh reader with missing order_intake restores from order-scope.json before POST.
+    fresh = SimpleNamespace(
+        home=home,
+        cfg={"account": "zalo-personal-1", "order_policy_file": str(policy_file)},
+        http=FakeHttp(),
+    )
+    fresh.http.fail = True
+    with pytest.raises(RuntimeError):
+        synchronize(fresh)
+    assert fresh.cfg["order_intake"] == {"enabled_after": 100}
+
+    # capture() refuses to emit unsupported:2 when order_intake is not yet loaded.
+    row = {"msgId": "1", "cliMsgId": "1", "fromUid": "u1", "dName": "Khách", "msgType": 2, "ev": 0, "serverTime": 200000, "sendDttm": 200000, "message": "x", "quote": None}
+    fake_db = SimpleNamespace(execute=lambda *a, **k: SimpleNamespace(fetchone=lambda: None))
+    with pytest.raises(SnapshotError, match="waiting_for_order_scope"):
+        zalo_capture(row, "g123", {"account": "zalo-personal-1", "user_id": "bot", "order_policy_file": str(policy_file)}, b"0" * 32, fake_db)
+
+
+def test_agent_loop_repairs_verifier_missing_item_once_and_blocks_second_fail(intake):
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=False)
+    _capture_settled(store, "m_aha", text="In thêm cho em 18 m lưới \n10 vải giống toa này nua nhé")
+    bad_call = {
+        "role": "model",
+        "parts": [{"functionCall": {"name": "propose_order_draft", "args": {"items": [{"ma_san_pham": None, "ten_mau": "Lưới", "so_luong": 18, "ghi_chu_mau_do": "18 mét lưới"}], "source_message_ids": ["m_aha"]}}}],
+    }
+    good_call = {
+        "role": "model",
+        "parts": [{"functionCall": {"name": "propose_order_draft", "args": {"items": [{"ma_san_pham": None, "ten_mau": "Lưới", "so_luong": 18, "ghi_chu_mau_do": "18 m lưới"}, {"ma_san_pham": None, "ten_mau": "Vải", "so_luong": 10, "ghi_chu_mau_do": "10 vải"}], "source_message_ids": ["m_aha"]}}}],
+    }
+
+    err = ValueError("VERIFY_REJECTED: thiếu 10 vải; missing_item [items]: thêm dòng 10 vải")
+    err.verification = {"approved": False, "reason": "thiếu 10 vải", "issues": [{"code": "missing_item", "field": "items", "repair": "thêm 10 vải"}]}
+
+    seen_responses = []
+
+    def fake_step(s, contents):
+        if len(contents) == 1:
+            return bad_call
+        seen_responses.append(contents[-1]["parts"][0]["functionResponse"]["response"])
+        return good_call
+
+    with patch("hub.agent_loop.model_step", side_effect=fake_step), patch("hub.agent_loop.verify_action", side_effect=[err, {"approved": True, "issues": []}]):
+        assert engine.order_intake.poll()
+
+    assert seen_responses[0]["state"] == "repair_proposal_from_verifier"
+    with store.db() as db:
+        assert db.execute("SELECT state FROM agent_runs").fetchone()[0] == "completed"
+        assert db.execute("SELECT count(*) FROM agent_proposals").fetchone()[0] == 1
+
+
+def test_agent_loop_verifier_repair_blocks_if_second_attempt_fails(intake):
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=False)
+    _capture_settled(store, "m_aha2", text="In thêm cho em 18 m lưới \n10 vải giống toa này nua nhé")
+    bad_call_1 = {
+        "role": "model",
+        "parts": [{"functionCall": {"name": "propose_order_draft", "args": {"items": [{"ma_san_pham": None, "ten_mau": "Lưới", "so_luong": 18}], "source_message_ids": ["m_aha2"]}}}],
+    }
+    bad_call_2 = {
+        "role": "model",
+        "parts": [{"functionCall": {"name": "propose_order_draft", "args": {"items": [{"ma_san_pham": None, "ten_mau": "Lưới", "so_luong": 18, "ghi_chu_mau_do": "still missing"}], "source_message_ids": ["m_aha2"]}}}],
+    }
+    err = ValueError("VERIFY_REJECTED: thiếu 10 vải; missing_item [items]: thêm dòng 10 vải")
+    err.verification = {"approved": False, "reason": "thiếu 10 vải", "issues": [{"code": "missing_item", "field": "items", "repair": "thêm 10 vải"}]}
+
+    with patch("hub.agent_loop.model_step", side_effect=[bad_call_1, bad_call_2]), patch("hub.agent_loop.verify_action", side_effect=[err, err]):
+        assert engine.order_intake.poll()
+
+    assert rows(store)[0]["state"] == "review"
+    with store.db() as db:
+        assert db.execute("SELECT state FROM agent_runs").fetchone()[0] == "review"
+
+
+def test_document_preview_and_order_screenshot_tolerate_failed_pdf(tmp_path):
+    from hub.document_preview import enrich
+    prepare = _load_live_zalo_modules("order_screenshot")[0].prepare
+
+    msgs = [
+        {
+            "account": "zalo-personal-1",
+            "thread_id": "g5402324928935037742",
+            "message_id": "m_failed_pdf",
+            "origin": "customer",
+            "sender": "Khách",
+            "text": "[File Zalo: Yuzu Bar dau.pdf]",
+            "timestamp": time.time() - 60,
+            "assets": [{"id": "a1", "kind": "file", "name": "Yuzu Bar dau.pdf", "state": "failed", "relative_path": ""}],
+        },
+        {
+            "account": "zalo-personal-1",
+            "thread_id": "g5402324928935037742",
+            "message_id": "m_qty",
+            "origin": "customer",
+            "sender": "Khách",
+            "text": "in giúp e 1 tấm ạ",
+            "timestamp": time.time() - 50,
+            "assets": [],
+        },
+    ]
+    enriched = enrich(msgs, tmp_path)
+    assert "File chưa tải sẵn trên NAS" in enriched[0]["evidence_capture_note"]
+
+    prepared, used = prepare(
+        msgs,
+        "job1",
+        tmp_path,
+        tmp_path / "cache",
+        capture_fn=lambda *a: (_ for _ in ()).throw(ValueError("No Zalo window")),
+        enrich_fn=lambda m, r: (_ for _ in ()).throw(ValueError("Preview error")),
+    )
+    assert used is True
+    assert "Preview error" in prepared[1]["evidence_capture_note"]
+
+
+def test_optional_fabric_verdict_and_an_nguyen_per_file_order(intake):
+    from hub.prompt_contract import optional_fabric_verdict
+    from hub.text_quantity_orders import explicit_quantity
+
+    verdict = {
+        "approved": False,
+        "reason": "Thông tin chất liệu 'vải' được đề cập trong tên file nhưng chưa được ghi nhận vào trường ghi_chu_mau_do của sản phẩm.",
+        "issues": [{"code": "missing_information", "field": "items[0].ghi_chu_mau_do", "repair": "Thêm thông tin chất liệu 'vải' vào ghi_chu_mau_do"}],
+    }
+    res = optional_fabric_verdict(verdict, {"items": [{"ma_san_pham": None, "so_luong": 1}]}, {"thread_id": "g5402324928935037742"})
+    assert res["approved"] is True
+
+    # Non-fabric missing_item must still stay rejected.
+    item_verdict = {
+        "approved": False,
+        "reason": "Thiếu dòng sản phẩm",
+        "issues": [{"code": "missing_item", "field": "items", "repair": "Thêm dòng 10 vải"}],
+    }
+    assert optional_fabric_verdict(item_verdict, {"items": [{"ma_san_pham": None, "so_luong": 18}]}, {"thread_id": "g123"})["approved"] is False
+
+    assert explicit_quantity({"origin": "customer", "text": "@In Phúc Thanh in giúp e mỗi file 1 tấm nha"}) == {
+        "quantity": "1",
+        "unit": "tấm",
+        "per_file": True,
+    }
+
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    store.bind("wa-1", "g5402324928935037742", "AN NGUYÊN-Xưởng In Vải-IN PHÚC THANH", 27, 27)
+    engine.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_AN", "customer_name": "AN NGUYEN"}
+    engine.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+    for idx in range(1, 7):
+        _capture_settled(
+            store,
+            f"f_{idx}",
+            thread_id="g5402324928935037742",
+            display_name="AN NGUYÊN-Xưởng In Vải-IN PHÚC THANH",
+            text=f"[File Zalo: Mau_{idx}.pdf]",
+            assets=[{"id": f"{idx:064x}", "name": f"Mau_{idx}.pdf", "kind": "file", "state": "ready", "relative_path": f"AN NGUYEN/2026-12/originals/Mau_{idx}.pdf", "sha256": "a" * 64}],
+        )
+    _capture_settled(
+        store,
+        "f_qty",
+        thread_id="g5402324928935037742",
+        display_name="AN NGUYÊN-Xưởng In Vải-IN PHÚC THANH",
+        text="@In Phúc Thanh in giúp e mỗi file 1 tấm nha",
+    )
+    assert engine.order_intake.poll()
+    r = rows(store)[0]
+    assert r["state"] == "awaiting_evidence"
+    orders = json.loads(r["payload"])["orders"]
+    assert len(orders) == 6
+    assert all(o["ma_san_pham"] == "MET" and o["so_luong"] == "1" for o in orders)

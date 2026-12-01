@@ -20,8 +20,8 @@ def render_asset(root, asset):
         raise ValueError("File preview outside NAS archive")
     if path.suffix.lower() not in (".pdf", ".ai") or asset.get("state") != "ready":
         raise ValueError("File preview requires a ready PDF/AI")
-    if path.stat().st_size > 32_000_000:
-        raise ValueError("File preview exceeds 32 MB")
+    if path.stat().st_size > 128 * 1024 * 1024:
+        raise ValueError("File preview exceeds 128 MiB")
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != asset["sha256"]:
         raise ValueError("File preview source hash changed")
@@ -52,18 +52,34 @@ def enrich(messages, root):
     count = 0
     for message in result:
         seen = set()
+        notes = []
         for asset in message.get("assets", []):
+            if asset.get('state') != 'ready':
+                from hub.quoted_files import verified_reference_only
+                if verified_reference_only(message):
+                    continue  # Render the explicit missing-file reference, not a fake PDF preview.
+                if Path(asset.get("name", "")).suffix.lower() in (".pdf", ".ai"):
+                    notes.append(f"File chưa tải sẵn trên NAS: {asset.get('name', 'file')} (vẫn giữ tin nguồn để lên đơn ERP)")
+                continue
             if Path(asset.get("name", "")).suffix.lower() not in (".pdf", ".ai"):
                 continue
             identity = asset.get("sha256") or asset.get("id")
             if identity in seen:
                 continue
             seen.add(identity)
-            pages = render_asset(root, asset)
+            try:
+                pages = render_asset(root, asset)
+            except (ValueError, OSError) as exc:
+                notes.append(f"Không tạo được preview cho {asset.get('name', 'file')}: {exc}")
+                continue
             count += len(pages)
             if count > 8:
                 raise ValueError("Too many document pages for evidence; staff review required")
             message.setdefault("images", []).extend(pages)
+        if notes:
+            existing_note = str(message.get("evidence_capture_note") or "").strip()
+            combined = "; ".join(notes)
+            message["evidence_capture_note"] = (existing_note + "; " + combined).strip("; ") if existing_note else combined
     return result
 
 
