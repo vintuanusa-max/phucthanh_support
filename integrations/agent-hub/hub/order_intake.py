@@ -763,7 +763,10 @@ class OrderIntake:
         # Owner-approved semantic mapping: verified mask order line -> MATNA.
         from unicodedata import normalize
         _norm_vemau = lambda s: re.sub(r"[\u0300-\u036f]", "", normalize("NFKD", (s or "").replace("đ", "d").replace("Đ", "D"))).lower()
-        vemau_allowed = bool(re.search(r"\b(?:(?:len|lam|in|ra|ve)(?:\s+[a-z0-9]+){0,5}\s+mau|ve\s+lai|lam\s+ro\s+net)\b", _norm_vemau(text)))
+        vemau_allowed = bool(re.search(
+            r"\b(?:(?:len|lam|in|ra|ve|chay)(?:\s+[a-z0-9]+){0,5}\s+(?:mau|test|thu)|test\s+(?:mau|vai|in)|thu\s+coi|in(?:\s+[a-z0-9]+){0,4}\s+coi|ve\s+lai|lam\s+ro\s+net)\b",
+            _norm_vemau(text),
+        ))
         for line in decision.orders:
             is_vemau = bool(line.ma_san_pham and vemau_allowed and line.ma_san_pham.strip().upper() == "VEMAU")
             if line.ma_san_pham and not verified_single_slip and id(line) not in mask_mapped and not (id(line) in meter_mapped and line.ma_san_pham == "MET") and not is_vemau and not re.search(

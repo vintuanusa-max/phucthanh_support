@@ -35,14 +35,22 @@ def _load_panel_rgb(
     """Load final archive JPG at full resolution when readable, falling back to preview PNG."""
     if archive_root and archive_relative and file_name:
         candidate = Path(archive_root) / str(archive_relative).replace('\\', '/') / file_name
+        prev_max = Image.MAX_IMAGE_PIXELS
         try:
+            if prev_max is not None and prev_max < 350_000_000:
+                Image.MAX_IMAGE_PIXELS = 350_000_000
             if candidate.is_file():
                 with Image.open(candidate) as im:
                     raw_size = im.size
+                    if raw_size[0] * raw_size[1] > 40_000_000:
+                        im.draft(im.mode, (2000, 2000))
+                        im.thumbnail((2000, 2000))
                     rgb_im = im.convert('RGB')
                 return rgb_im, raw_size, 'archive_jpg'
-        except OSError:
+        except (OSError, Image.DecompressionBombError):
             pass
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
     if isinstance(preview_obj, dict) and preview_obj.get('data'):
         try:
             raw = base64.b64decode(preview_obj['data'])

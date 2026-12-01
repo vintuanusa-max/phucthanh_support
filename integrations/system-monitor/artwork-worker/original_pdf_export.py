@@ -19,6 +19,7 @@ def export(job,src,folder):
   for x in range(1,d.xref_length()):
    if d.xref_is_stream(x):
     n=d.xref_get_key(x,'N')[1]
+    if n not in ('1','3','4') or d.xref_get_key(x,'Subtype')[1]=='/Image':continue
     b=d.xref_stream(x)
     if len(b)>128 and b[36:40]==b'acsp':
      if n=='4':profiles[hashlib.sha256(b).hexdigest()]=b

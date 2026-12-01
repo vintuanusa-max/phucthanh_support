@@ -268,7 +268,7 @@ class ArtworkChecks:
         self.pet.recover()
         self.jpg.recover()
         with self.store.db() as d:
-            rows=d.execute("SELECT * FROM artwork_checks WHERE state='reading'").fetchall()
+            rows=d.execute("SELECT * FROM artwork_checks WHERE state IN ('reading','routing')").fetchall()
         for row in rows:
             try:self.finish(row,{'errors':['Bước đọc bị gián đoạn khi Hub khởi động lại; cần kiểm tra, không tự phát lại.'],'execution_allowed':False})
             except Exception:pass
@@ -339,10 +339,11 @@ class ArtworkChecks:
                     except ValueError:continue
                     references.append({'name':ref['id'],'sha256':ref['sha256'],'relative_path':rel})
                 payload={'brief_id':row['id'],'conversation':p['conversation_id'],'thread_id':p['thread_id'],'source_message_id':mid,'asset':a,'relation':relation,'reference_assets':references}
-                with self.store.db() as d:d.execute('INSERT OR IGNORE INTO artwork_checks VALUES(?,?,?,?,?,?,?)',(identity,row['id'],account,'awaiting_upload',json.dumps(payload,ensure_ascii=False),'{}',time.time()))
+                with self.store.db() as d:d.execute('INSERT OR IGNORE INTO artwork_checks VALUES(?,?,?,?,?,?,?)',(identity,row['id'],account,'routing',json.dumps(payload,ensure_ascii=False),'{}',time.time()))
                 from hub.group_original_jpg import route
                 with self.store.db() as d: routed_row=d.execute('SELECT * FROM artwork_checks WHERE id=?',(identity,)).fetchone()
-                route(self,routed_row,p)
+                if not route(self,routed_row,p):
+                    with self.store.db() as d: d.execute("UPDATE artwork_checks SET state='awaiting_upload' WHERE id=? AND state='routing'",(identity,))
 
     def pending(self,account):
         if account not in self.e.settings.inboxes:return None

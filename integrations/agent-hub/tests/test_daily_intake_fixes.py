@@ -274,3 +274,221 @@ def test_auto_order_dispatch_still_rejects_unmatched_quantity_and_piece_mismatch
     assert child[0]["state"] == "review"
     assert "Số lượng không xuất hiện trong tin nguồn" in json.loads(child[0]["result"])["reason"]
     assert not engine.erp.calls
+
+
+@pytest.mark.parametrize(
+    "sample_text",
+    [
+        "in test trên vải poly mịn e đã gửi c nhé",
+        "Cháu sắp xếp cái đai thử coi được in chưa? In cho cô coi rồi có gì làm luôn",
+    ],
+)
+def test_vemau_allows_test_and_trial_requests(intake, sample_text):
+    from hub.models import IntakeDecision
+
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    _capture_settled(store, "m_test", text=sample_text)
+    run_id = "run-vemau-test"
+    payload = {
+        "messages": ["m_test"],
+        "group_name": "Khách - A",
+        "sender": "Khách",
+        "sender_key": "k1",
+        "unified_intake": True,
+    }
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO intake_runs(id,account,thread_id,conversation,state,payload,result,created) VALUES(?,?,?,?,?,?,?,?)",
+            (run_id, "wa-1", "g123", 20, "queued", json.dumps(payload), "{}", time.time()),
+        )
+        cap_payload = json.loads(db.execute("SELECT payload FROM captures WHERE message_id=?", ("m_test",)).fetchone()[0])
+    run = dict(id=run_id, account="wa-1", thread_id="g123", conversation=20, payload=json.dumps(payload))
+    msgs = [("m_test", cap_payload)]
+    dec = IntakeDecision(
+        action="draft_order",
+        source_message_ids=[1],
+        orders=[{"ma_san_pham": "VEMAU", "ten_mau": "Mẫu test", "so_luong": 2, "ghi_chu_mau_do": sample_text}],
+    )
+    with patch("hub.drive_order_brief.collect_drive_order", return_value=None):
+        engine.order_intake.analyze(run, payload, msgs, agent_decision=dec)
+    with store.db() as db:
+        row = db.execute("SELECT state FROM intake_runs WHERE id=?", (run_id,)).fetchone()
+    assert row["state"] == "awaiting_evidence"
+
+
+def test_vemau_still_rejects_color_selection_without_sample_request(intake):
+    from hub.models import IntakeDecision
+
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    _capture_settled(store, "m_color", text="chọn màu số 1 nhé em")
+    run_id = "run-vemau-reject"
+    payload = {
+        "messages": ["m_color"],
+        "group_name": "Khách - A",
+        "sender": "Khách",
+        "sender_key": "k1",
+        "unified_intake": True,
+    }
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO intake_runs(id,account,thread_id,conversation,state,payload,result,created) VALUES(?,?,?,?,?,?,?,?)",
+            (run_id, "wa-1", "g123", 20, "queued", json.dumps(payload), "{}", time.time()),
+        )
+        cap_payload = json.loads(db.execute("SELECT payload FROM captures WHERE message_id=?", ("m_color",)).fetchone()[0])
+    run = dict(id=run_id, account="wa-1", thread_id="g123", conversation=20, payload=json.dumps(payload))
+    msgs = [("m_color", cap_payload)]
+    dec = IntakeDecision(
+        action="draft_order",
+        source_message_ids=[1],
+        orders=[{"ma_san_pham": "VEMAU", "ten_mau": "Màu 1", "so_luong": 2, "ghi_chu_mau_do": ""}],
+    )
+    with pytest.raises(ValueError, match="Product code is not present in source text"):
+        engine.order_intake.analyze(run, payload, msgs, agent_decision=dec)
+
+
+def test_quality_audit_handles_large_jpg_without_decompression_bomb(tmp_path):
+    from PIL import Image
+    from hub.quality_audit import audit_jpg_export
+
+    rel_dir = tmp_path / "AN NGUYEN" / "DESIGNER" / "Yuki_Cafe_Cuoi" / "REVIEW-1"
+    rel_dir.mkdir(parents=True)
+    jpg_path = rel_dir / "Yuki_Cafe_Cuoi.jpg"
+    Image.new("CMYK", (600, 960), (0, 200, 100, 0)).save(jpg_path, format="JPEG", dpi=(300, 300))
+    plan = {
+        "renderer": "original_pdf_v1",
+        "order_code": "Yuki Cafe Cuoi",
+        "panels": [{"name": "page_1", "output_cm": [600 * 2.54 / 300, 960 * 2.54 / 300], "corner_marks": False}],
+    }
+    report = {"panels": [{"name": "page_1", "size_cm": [600 * 2.54 / 300, 960 * 2.54 / 300], "file": "Yuki_Cafe_Cuoi.jpg"}]}
+    # Simulate Pillow limit lower than image pixels (would raise DecompressionBombError without fix).
+    with patch.object(Image, "MAX_IMAGE_PIXELS", 100_000):
+        audit = audit_jpg_export(
+            plan,
+            report,
+            archive_root=tmp_path,
+            archive_relative="AN NGUYEN/DESIGNER/Yuki_Cafe_Cuoi/REVIEW-1",
+            verification={"pass": True, "issues": []},
+        )
+        assert Image.MAX_IMAGE_PIXELS == 100_000
+    assert audit["passed"] is True
+    assert audit["panels"][0]["pixel_source"] == "archive_jpg"
+    assert audit["panels"][0]["actual_size_cm"] == [5.08, 8.128]
+
+
+def test_artwork_checks_discover_does_not_expose_routing_psd_to_pending(tmp_path, monkeypatch):
+    import hashlib
+    from test_hub import setup as hub_setup
+
+    s, store, engine = hub_setup.__wrapped__(tmp_path)
+    archive = tmp_path / "archive"
+    psd_rel = "INJAE/2026-12/originals/abc__n270.psd"
+    psd_path = archive / psd_rel
+    psd_path.parent.mkdir(parents=True)
+    psd_bytes = b"8BPS-fake-psd"
+    psd_path.write_bytes(psd_bytes)
+    sha = hashlib.sha256(psd_bytes).hexdigest()
+
+    monkeypatch.setenv("HUB_SOURCE_ARCHIVE", str(archive))
+    s.inboxes["wa-1"].update(channel="zalo", capture_enabled=True, archive_root=str(archive))
+    store.bind("wa-1", "g3427098896227768665", "INJAE", 10, 20)
+    engine.order_intake.sync_policy("wa-1", {"zalo_internal_members": []})
+    brief_payload = {
+        "account": "wa-1",
+        "thread_id": "g3427098896227768665",
+        "conversation_id": 20,
+        "created_at": time.time() + 10,
+        "sources": [
+            {
+                "message_id": "m1",
+                "text": "in test",
+                "assets": [
+                    {
+                        "id": "a1",
+                        "name": "n270.psd",
+                        "kind": "file",
+                        "state": "ready",
+                        "relative_path": psd_rel,
+                        "sha256": sha,
+                        "size": len(psd_bytes),
+                    }
+                ],
+            }
+        ],
+        "brief": {"title": "n270.psd"},
+    }
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO design_briefs(id,run_id,account,thread_id,conversation,payload,created) VALUES(?,?,?,?,?,?,?)",
+            ("b1", "r1", "wa-1", "g3427098896227768665", 20, json.dumps(brief_payload), time.time()),
+        )
+
+    seen_pending_during_route = []
+
+    def spy_shared_source(*args, **kwargs):
+        seen_pending_during_route.append(engine.artwork_checks.pending("wa-1"))
+        return psd_path
+
+    with patch("hub.shared_source.shared_source", side_effect=spy_shared_source):
+        engine.artwork_checks.discover("wa-1")
+
+    assert seen_pending_during_route == [None]
+    assert engine.artwork_checks.pending("wa-1") is None
+    with store.db() as db:
+        row = db.execute("SELECT state, result FROM artwork_checks WHERE brief_id='b1'").fetchone()
+    assert row["state"] == "done"
+    assert json.loads(row["result"])["state"] == "routed_jpg"
+
+
+def test_original_pdf_export_skips_image_streams_during_icc_scan(tmp_path):
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        pytest.skip("pymupdf not installed")
+    from test_output_names_and_daily_fixes import _load_worker_module
+
+    mod = _load_worker_module("original_pdf_export_bomb_test", "original_pdf_export.py")
+    if mod is None:
+        pytest.skip("original_pdf_export.py not found")
+
+    pdf_path = tmp_path / "cmyk_with_image.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_rect(fitz.Rect(10, 10, 190, 90), fill=(0.2, 0.4, 0.6))
+    from PIL import Image
+
+    img_path = tmp_path / "img.jpg"
+    Image.new("CMYK", (100, 100), (0, 200, 100, 0)).save(img_path, format="JPEG")
+    page.insert_image(fitz.Rect(20, 20, 80, 80), filename=str(img_path))
+    doc.save(pdf_path)
+    doc.close()
+
+    real_open = fitz.open
+
+    def guarded_open(*args, **kwargs):
+        d = real_open(*args, **kwargs)
+        orig_xref_stream = d.xref_stream
+
+        def fail_on_image_stream(xref):
+            if d.xref_get_key(xref, "Subtype")[1] == "/Image":
+                raise fitz.FzErrorFormat("code=7: compression bomb detected")
+            return orig_xref_stream(xref)
+
+        d.xref_stream = fail_on_image_stream
+        return d
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    job = {
+        "archive_relative": "AN NGUYEN/DESIGNER/test/REVIEW-1",
+        "plan": {
+            "order_code": "test_cmyk",
+            "source_kind": "pdf",
+            "panels": [{"name": "page_1", "output_cm": [200 * 2.54 / 72, 100 * 2.54 / 72]}],
+        },
+    }
+    with patch.object(fitz, "open", side_effect=guarded_open):
+        res = mod.export(job, pdf_path, out_dir)
+    assert res["report"]["original_pdf_verified"] is True
+    assert res["report"]["panels"][0]["mode"] == "CMYK"
