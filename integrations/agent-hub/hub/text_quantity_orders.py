@@ -50,6 +50,17 @@ def explicit_quantity(message):
         amount = Decimal(meter[1].replace('.', '') + '.' + (meter[2] or '0'))
         if not 0 < amount <= 1000000:
             return None
+        lot = re.search(r'\blô\s+([\w.-]+)', text, re.I)
+        if lot:
+            lot_label = 'Lô ' + lot.group(1)
+            clean_note = re.sub(r'^\s*@\S+(?:\s+@\S+)*\s*', '', unicodedata.normalize('NFC', message.get('text', '')).strip()).strip()
+            return {
+                'quantity': format(amount.normalize(), 'f'),
+                'unit': 'mét',
+                'model_name': lot_label,
+                'line_note': clean_note,
+                'meter_lot': True,
+            }
         return {'quantity':format(amount.normalize(), 'f'), 'unit':'mét'}
     from hub.quantity_review import folded
     if re.fullmatch(r'\s*(?:(?:lam|len|in|ve)\s+mau|mau\s+gap)(?:\s+(?:gap|giup|em|e|anh|chi|nha|nhe|a))*[.!]?\s*',folded(text)):
@@ -106,10 +117,35 @@ def uncovered_quantities(messages):
         if (candidate or meter_request or color_err) and not explicit_quantity(m):result.append(m['message_id'])
     return result
 
+def _is_customer_media(m):
+    return (
+        m.get('origin') == 'customer'
+        and not m.get('recalled')
+        and not m.get('revision')
+        and not m.get('quoted_image')
+        and bool(m.get('images') or m.get('assets') or m.get('attachments'))
+    )
+
+
+def _is_text_before_media(messages, q_idxs):
+    if len(q_idxs) < 2:
+        return False
+    if not any(_is_customer_media(m) for m in messages[q_idxs[-1] + 1:]):
+        return False
+    for idx, qi in enumerate(q_idxs):
+        end = q_idxs[idx + 1] if idx + 1 < len(q_idxs) else len(messages)
+        if not any(_is_customer_media(m) for m in messages[qi + 1:end]):
+            return False
+    return True
+
+
 def quantity_groups(messages):
     from hub.color_quantity import groups
     selected=[explicit_quantity(m) for m in messages if explicit_quantity(m)]
-    if selected and all(q.get('model_name') for q in selected):return groups(messages)
+    if selected and all(q.get('model_name') and not q.get('meter_lot') for q in selected):return groups(messages)
+    q_idxs=[i for i,m in enumerate(messages) if explicit_quantity(m)]
+    if _is_text_before_media(messages, q_idxs):
+        return [messages[qi:(q_idxs[k + 1] if k + 1 < len(q_idxs) else len(messages))] for k, qi in enumerate(q_idxs)]
     result=[];current=[];has_quantity=False
     for m in messages:
         media=bool(m.get('images') or m.get('assets') or m.get('quoted_image') or m.get('quoted_file') or m.get('attachments')) and not m.get('recalled')
@@ -173,8 +209,15 @@ def quantity_lines(quantity,run_id,photos,extra_notes='',files=None,thread_id=''
     extra = str(extra_notes or '').strip()
     if extra and not quantity.get('sample_default'):
         note = (note + '\n' + extra).strip() if note else extra
-    return [{'ma_san_pham':'VEMAU' if quantity.get('sample_vemau') else None,'ten_mau':('Lên mẫu' if quantity.get('sample_default') else quantity.get('model_name')) or 'Đơn theo tin khách ('+quantity['unit']+')',
-             'so_luong':quantity['quantity'],'ghi_chu_mau_do':note}]
+    line = {
+        'ma_san_pham': 'VEMAU' if quantity.get('sample_vemau') else ('MET' if quantity.get('unit') == 'mét' else None),
+        'ten_mau': ('Lên mẫu' if quantity.get('sample_default') else quantity.get('model_name')) or 'Đơn theo tin khách ('+quantity['unit']+')',
+        'so_luong': quantity['quantity'],
+        'ghi_chu_mau_do': note,
+    }
+    if quantity.get('meter_lot') and quantity.get('model_name'):
+        line['ten_don_hang'] = quantity['model_name']
+    return [line]
 
 
 def validate_quantity_sources(marker,messages):
@@ -193,6 +236,7 @@ def validate_quantity_sources(marker,messages):
     if marker.get('per_file'):expected['per_file']=True
     if marker.get('sample_default'):expected['sample_default']=True
     if marker.get('sample_vemau'):expected['sample_vemau']=True
+    if marker.get('meter_lot'):expected['meter_lot']=True
     if explicit_quantity(m)!=expected:return False
     if marker.get('per_image') and (not marker.get('image_sources') or marker['image_sources']!=customer_image_sources(messages)):return False
     if marker.get('per_file') and (not marker.get('file_sources') or marker['file_sources']!=customer_file_sources(messages)):return False
@@ -300,7 +344,10 @@ def split_explicit(intake,run,payload,messages):
         from hub.intake_semantic_fallback import defer
         return defer(payload, 'ambiguous_quantity_groups')
     from hub.color_quantity import parse as color_parse
-    if all(isinstance(color_parse(m), dict) and not color_parse(m).get('invalid') for m in selected):
+    if (
+        all(isinstance(color_parse(m), dict) and not color_parse(m).get('invalid') for m in selected)
+        or all(explicit_quantity(m).get('meter_lot') for m in selected)
+    ):
         import hashlib, time
         results = []
         for context in groups:

@@ -1122,3 +1122,100 @@ def test_raster_instructions_preserve_tolerates_ocr_text_evidence_while_edit_sta
     }
     with pytest.raises(ValueError, match="Ghi chú không thuộc hội thoại nguồn"):
         validate(edit_spec, ctx, images)
+
+
+def test_injae_text_before_media_meter_lots_split_independently_and_drop_qa(intake):
+    from hub.evidence_document import select_sources
+    from hub.text_quantity_orders import explicit_quantity, quantity_groups, validate_quantity_sources
+    from test_order_intake import capture
+
+    q1_text = "@Thôngg lô 1126 in cho c 42 mét trên vải chống thấm bên c mới gửi sang"
+    q2_text = "@Thôngg lô 1120 hoạ tiết c khoanh in cho c 42 mét trên vải chống thấm bên c vừa gửi sang"
+    q1 = explicit_quantity({"origin": "customer", "text": q1_text})
+    q2 = explicit_quantity({"origin": "customer", "text": q2_text})
+    assert q1 and q1["meter_lot"] is True and q1["model_name"] == "Lô 1126" and q1["quantity"] == "42" and q1["unit"] == "mét"
+    assert q2 and q2["meter_lot"] is True and q2["model_name"] == "Lô 1120" and q2["quantity"] == "42" and q2["unit"] == "mét"
+
+    # Regression: image-before-quantity grouping still works
+    img_before = [
+        {"message_id": "a1", "origin": "customer", "text": "[Ảnh]", "images": ["x1"]},
+        {"message_id": "a2", "origin": "customer", "text": "in cho c 10 mét trên vải lụa"},
+        {"message_id": "b1", "origin": "customer", "text": "[Ảnh]", "images": ["x2"]},
+        {"message_id": "b2", "origin": "customer", "text": "in cho c 15 mét trên vải lụa"},
+    ]
+    g_reg = quantity_groups(img_before)
+    assert [[m["message_id"] for m in grp] for grp in g_reg] == [["a1", "a2"], ["b1", "b2"]]
+
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    tid = "g3427098896227768665"
+    gname = "INJAE- CTY IN PHÚC THANH"
+    store.bind("wa-1", tid, gname, 20, 20)
+    engine.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_INJAE", "customer_name": "INJAE"}
+    engine.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+
+    base_ts = time.time() - 250
+    specs = [
+        ("m1", "staff", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m2", "staff", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m3", "staff", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m4", "staff", "Lô 1201", [], None),
+        ("m5", "customer", "@Đàm Hoaaa c ơi c chụp hộ e có thông tin giấy giờ gì ko c", [IMAGE], {"message_id": "m1", "client_message_id": "c_m1", "sender_id": "staff_1", "sender": "Đàm Hoaaa", "timestamp": base_ts, "resolved": True}),
+        ("m6", "customer", "c xem hộ e có pải c nhận bịch này ko", [IMAGE], None),
+        ("m7", "staff", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m8", "customer", q1_text, [], None),
+        ("m9", "customer", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m10", "customer", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m11", "customer", q2_text, [], None),
+        ("m12", "customer", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m13", "customer", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+        ("m14", "customer", "[Ảnh Zalo lưu trong kho NAS]", [IMAGE], None),
+    ]
+    for idx, (mid, origin, text, imgs, quote) in enumerate(specs):
+        capture(
+            store,
+            mid,
+            thread_id=tid,
+            display_name=gname,
+            origin=origin,
+            sender="Đàm Hoaaa" if origin == "staff" else "Nguyệt Nguyễn Thị",
+            sender_id="staff_1" if origin == "staff" else "cust_1",
+            text=text,
+            images=imgs,
+            quoted_image=quote,
+            timestamp=base_ts + idx,
+        )
+    with store.db() as db:
+        db.execute("UPDATE jobs SET created=?", (base_ts,))
+        raw_msgs = select_sources(db, "wa-1", tid, [s[0] for s in specs])
+    grouped = quantity_groups(raw_msgs)
+    assert [[m["message_id"] for m in grp] for grp in grouped] == [
+        ["m8", "m9", "m10"],
+        ["m11", "m12", "m13", "m14"],
+    ]
+
+    assert engine.order_intake.poll()
+    all_runs = rows(store)
+    parents = [r for r in all_runs if not json.loads(r["payload"]).get("model_parent")]
+    children = [r for r in all_runs if json.loads(r["payload"]).get("model_parent")]
+    assert len(parents) == 1 and parents[0]["state"] == "superseded"
+    assert len(children) == 2 and all(c["state"] == "awaiting_evidence" for c in children)
+
+    children_by_lot = {}
+    for c in children:
+        cp = json.loads(c["payload"])
+        assert len(cp["orders"]) == 1
+        line = cp["orders"][0]
+        assert line["ma_san_pham"] == "MET"
+        assert line["so_luong"] == "42"
+        assert line["ten_don_hang"] == line["ten_mau"]
+        assert "vải chống thấm" in line["ghi_chu_mau_do"]
+        with store.db() as db:
+            child_sources = select_sources(db, "wa-1", tid, cp["messages"])
+        assert validate_quantity_sources(cp["text_quantity_order"], child_sources) is True
+        children_by_lot[line["ten_don_hang"]] = cp["messages"]
+
+    assert children_by_lot == {
+        "Lô 1126": ["m8", "m9", "m10"],
+        "Lô 1120": ["m11", "m12", "m13", "m14"],
+    }
