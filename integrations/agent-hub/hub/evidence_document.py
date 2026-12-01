@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -224,7 +225,14 @@ def erp_evidence_png(document):
         raise ValueError('No evidence pages')
     width, height = max(f.width for f in frames), sum(f.height for f in frames)
     if width * height > 24_000_000:
-        raise ValueError('Combined evidence exceeds pixel limit')
+        if len(frames) > 10 or width * height > 32_000_000:
+            raise ValueError('Combined evidence exceeds pixel limit')
+        scale = math.sqrt(23_900_000 / (width * height))
+        frames = [
+            f.resize((max(1, int(f.width * scale)), max(1, int(f.height * scale))), Image.Resampling.LANCZOS)
+            for f in frames
+        ]
+        width, height = max(f.width for f in frames), sum(f.height for f in frames)
     canvas = Image.new('RGB', (width, height), 'white')
     y = 0
     for frame in frames:
@@ -233,12 +241,28 @@ def erp_evidence_png(document):
     buffer = BytesIO()
     canvas.save(buffer, format='PNG', optimize=True)
     data = buffer.getvalue()
+    if len(data) > 4_000_000:
+        buffer = BytesIO()
+        canvas.quantize(colors=256).save(buffer, format='PNG', optimize=True)
+        data = buffer.getvalue()
+    for factor in (0.85, 0.72, 0.60):
+        if len(data) <= 5_000_000:
+            break
+        resized = canvas.resize((max(1, round(canvas.width * factor)), max(1, round(canvas.height * factor))), Image.Resampling.LANCZOS)
+        buffer = BytesIO()
+        resized.quantize(colors=256).save(buffer, format='PNG', optimize=True)
+        data = buffer.getvalue()
     if len(data) > 5_000_000:
         raise ValueError('Combined evidence exceeds ERP limit')
     destination = root / 'erp-all-pages.png'
-    if destination.exists() and destination.read_bytes() != data:
-        raise ValueError('Existing combined evidence mismatch')
-    destination.write_bytes(data)
+    if destination.exists():
+        existing = destination.read_bytes()
+        if existing != data and not (len(existing) > 4_000_000 and len(data) <= 4_000_000):
+            raise ValueError('Existing combined evidence mismatch')
+    if not destination.exists() or destination.read_bytes() != data:
+        tmp = root / 'erp-all-pages.part'
+        tmp.write_bytes(data)
+        tmp.replace(destination)
     return data
 
 

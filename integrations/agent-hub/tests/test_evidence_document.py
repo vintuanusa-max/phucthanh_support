@@ -90,3 +90,31 @@ def test_selection_binds_image_and_group():
         select_sources(db, "z", "other-group", ["1"])
     db.execute("UPDATE media SET capture_id='cap'")
     assert select_sources(db, "z", "g123", ["1"])[0]["images"][0]["data"] == base64.b64encode(PNG).decode()
+
+
+def test_erp_evidence_png_handles_9_and_10_pages_within_limits(tmp_path):
+    import hashlib
+
+    def _make_doc(n_pages):
+        d = tmp_path / f"doc-{n_pages}"
+        d.mkdir()
+        pages = []
+        for idx in range(1, n_pages + 1):
+            img = Image.new("RGB", (1400, 1980), "#ffffff")
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            raw = buf.getvalue()
+            name = f"page-{idx:03}.png"
+            (d / name).write_bytes(raw)
+            pages.append({"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)})
+        return {"directory": str(d), "pages": pages}
+
+    for count in (9, 10):
+        data = erp_evidence_png(_make_doc(count))
+        assert 0 < len(data) <= 5_000_000
+        with Image.open(BytesIO(data)) as combined:
+            assert combined.format == "PNG"
+            assert combined.width * combined.height <= 24_000_000
+
+    with pytest.raises(ValueError, match="pixel limit"):
+        erp_evidence_png(_make_doc(11))
