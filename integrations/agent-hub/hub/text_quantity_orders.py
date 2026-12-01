@@ -5,6 +5,10 @@ import unicodedata
 from hub.quote_conversation_evidence import fingerprint
 
 METER_AMOUNT = r'(?<![\w.,])\d+(?:[.,]\d+)*\s*(?:mét|met|m)\b'
+MEDIA_TAG_RE = re.compile(r'\[(?:file|ảnh|anh|tệp|tep|video|tài liệu|tai lieu)\s+(?:zalo|whatsapp|viber)[^\]]*\]', re.I)
+
+def _strip_media_tags(text):
+    return MEDIA_TAG_RE.sub(' ', text or '').strip()
 
 def explicit_quantity(message):
     if message.get('origin')!='customer' or message.get('revision') or message.get('recalled'):return None
@@ -14,7 +18,7 @@ def explicit_quantity(message):
     from hub.color_quantity import parse
     breakdown=parse(message)
     if breakdown is not None:return None if breakdown.get('invalid') else breakdown
-    text=unicodedata.normalize('NFC',message.get('text','')).casefold()
+    text=_strip_media_tags(unicodedata.normalize('NFC',message.get('text',''))).casefold()
     if re.search(METER_AMOUNT, text):
         # A standalone production request is a quantity. Widths, alternatives
         # and mixed instructions need review before any sibling line is sent.
@@ -95,7 +99,7 @@ def uncovered_quantities(messages):
     result=[]
     for m in messages:
         if m.get('origin')!='customer' or m.get('revision') or m.get('recalled'):continue
-        text=unicodedata.normalize('NFC',m.get('text','')).casefold()
+        text=_strip_media_tags(unicodedata.normalize('NFC',m.get('text',''))).casefold()
         candidate=re.search(r'(?<!\w)\d[\d.,]*\s*(?:cặp|cái|chiếc|tấm|bộ|áo|nón|logo|pet|c)\b|\b(?:sl|số lượng)\s*[:：]?\s*\d',text)
         meter_request = re.search(METER_AMOUNT, text) and re.search(r'\b(?:làm|in|chạy|đặt|lấy|sl|số lượng)\b', text)
         color_err = isinstance(parse_color(m), dict) and parse_color(m).get('invalid')

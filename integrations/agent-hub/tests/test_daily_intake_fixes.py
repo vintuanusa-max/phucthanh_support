@@ -736,3 +736,49 @@ def test_optional_fabric_verdict_and_an_nguyen_per_file_order(intake):
     orders = json.loads(r["payload"])["orders"]
     assert len(orders) == 6
     assert all(o["ma_san_pham"] == "MET" and o["so_luong"] == "1" for o in orders)
+
+
+def test_uncovered_quantities_ignores_zalo_file_wrapper_tokens(intake):
+    from hub.text_quantity_orders import uncovered_quantities
+
+    filenames = [
+        "Daigu In Garden - vai 1m2 vs 1m8.pdf",
+        "Daigu in Garden - Vai 1m vs 1m7.pdf",
+        "Daigu in Garden dau - vai 1m vs 1m6.pdf",
+        "Yuki Cafe Cuoi.pdf",
+        "Yuki cafe đầu.pdf",
+        "Yuki Cafe giữa.pdf",
+    ]
+    msgs = [
+        {"message_id": f"m_{idx}", "origin": "customer", "text": f"[File Zalo: {name}]"}
+        for idx, name in enumerate(filenames, 1)
+    ] + [{"message_id": "m_qty", "origin": "customer", "text": "@In Phúc Thanh in giúp e mỗi file 1 tấm nha"}]
+    assert uncovered_quantities(msgs) == []
+
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    store.bind("wa-1", "g5402324928935037742", "AN NGUYÊN-Xưởng In Vải-IN PHÚC THANH", 27, 27)
+    engine.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_AN", "customer_name": "AN NGUYEN"}
+    engine.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+    for idx, name in enumerate(filenames, 1):
+        _capture_settled(
+            store,
+            f"dg_{idx}",
+            thread_id="g5402324928935037742",
+            display_name="AN NGUYÊN-Xưởng In Vải-IN PHÚC THANH",
+            text=f"[File Zalo: {name}]",
+            assets=[{"id": f"{idx + 10:064x}", "name": name, "kind": "file", "state": "ready", "relative_path": f"AN NGUYEN/2026-12/originals/{name}", "sha256": "b" * 64}],
+        )
+    _capture_settled(
+        store,
+        "dg_qty",
+        thread_id="g5402324928935037742",
+        display_name="AN NGUYÊN-Xưởng In Vải-IN PHÚC THANH",
+        text="@In Phúc Thanh in giúp e mỗi file 1 tấm nha",
+    )
+    assert engine.order_intake.poll()
+    r = rows(store)[0]
+    assert r["state"] == "awaiting_evidence"
+    orders = json.loads(r["payload"])["orders"]
+    assert len(orders) == 6
+    assert all(o["ma_san_pham"] == "MET" and o["so_luong"] == "1" for o in orders)
