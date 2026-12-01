@@ -609,6 +609,15 @@ Trả JSON: file_role (artwork|maket|production_slip|mixed|unknown), same_design
                 'nếu ghi nhận thì chỉ để kind=observation. '
                 'print_process=' + ('sublimation' if target_process == 'sublimation' else 'both|sublimation') + '.'
             )
+        if any(r == 'file_page:2' for r in refs):
+            prompt += (
+                '\nFILE NHIỀU TRANG / NHIỀU ARTBOARD (vd MOMO1+2, SLOWING1+2, IBD1+2): '
+                'một file .ai/.pdf có thể chứa nhiều artboard cho các phương án/biến thể khác nhau (hoặc 2 layout in test trên cùng một phiếu lệnh). '
+                'BẮT BUỘC đối chiếu từng file_page với đúng maket tương ứng của chính nó trên phiếu lệnh hoặc ảnh maket rời; '
+                'TUYỆT ĐỐI KHÔNG lấy kích thước hoặc nội dung của maket biến thể này so chéo sang file_page của biến thể kia rồi kết luận same_design="mismatch" hay tạo conflict. '
+                'Nếu trang khớp với maket rời gửi kèm (hoặc các trang đều khớp đúng các maket tương ứng trên phiếu lệnh) thì đặt same_design="proposed" và ghi rõ trang nào khớp mẫu nào dưới dạng kind="observation". '
+                'Chỉ đặt same_design="mismatch" khi không có trang nào khớp mẫu yêu cầu hoặc chính trang tương ứng bị sai nội dung/kích thước.'
+            )
         if target_process == 'sublimation':
             prompt += ('\nFILE JPG NHIỀU MẪU: một AI/PDF có thể chứa nhiều artboard/mã mẫu, '
                        'trong khi phiếu hiện tại chỉ yêu cầu một hoặc vài mã. Nếu trang của mẫu được '

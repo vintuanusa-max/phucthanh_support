@@ -858,3 +858,267 @@ def test_order_sync_retries_transport_error_on_evidence_upload(tmp_path, monkeyp
         _run_case([422, 200])
     except httpx.HTTPStatusError:
         pass
+
+
+def test_individual_slips_skips_quoted_slip_reference_and_supersedes_settled_parent(intake):
+    from hub.canavi_slip_policy import GROUPS
+    from hub.individual_slips import run as run_individual_slips
+
+    settings, store, engine = intake
+    thread_id = sorted(GROUPS)[0]
+    policy = {
+        "group_intake_rules": {
+            "zalo-personal-1": {
+                thread_id: {"mode": "primary_slip_sender", "primary_sender_id": "pear"}
+            }
+        }
+    }
+    base_msg = {
+        "account": "zalo-personal-1",
+        "thread_id": thread_id,
+        "sender_id": "pear",
+        "origin": "customer",
+        "direction": "incoming",
+        "timestamp": 1796101574.0,
+        "revision": 0,
+        "recalled": False,
+    }
+    maket_msg = {**base_msg, "message_id": "m_maket", "images": ["img_maket"]}
+    slip_msg = {**base_msg, "message_id": "m_slip", "images": ["img_slip"]}
+    quote_msg = {
+        **base_msg,
+        "message_id": "m_quote",
+        "text": "đơn này khách cần duyệt 1 trong 2 mặt in",
+        "images": ["img_slip_quote"],
+        "quoted_image": {"message_id": "m_slip", "resolved": True},
+    }
+
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO intake_runs(id,account,thread_id,conversation,state,payload,created) VALUES(?,?,?,?,?,?,?)",
+            ("parent_1", "zalo-personal-1", thread_id, 16, "analyzing", json.dumps({"group_name": "CANAVI HCM2", "messages": ["m_maket", "m_slip"]}), time.time()),
+        )
+        db.execute(
+            "INSERT INTO intake_runs(id,account,thread_id,conversation,state,payload,created) VALUES(?,?,?,?,?,?,?)",
+            ("parent_2", "zalo-personal-1", thread_id, 16, "analyzing", json.dumps({"group_name": "CANAVI HCM2", "messages": ["m_quote"]}), time.time()),
+        )
+
+    states = {}
+
+    def _state(rid, st, res):
+        states[rid] = (st, res)
+        with store.db() as db:
+            db.execute("UPDATE intake_runs SET state=?, result=? WHERE id=?", (st, json.dumps(res, ensure_ascii=False), rid))
+
+    fake_intake = SimpleNamespace(
+        store=SimpleNamespace(db=store.db, images=lambda ids: [{"mime_type": "image/jpeg", "data": ids[0]}]),
+        policy=lambda _acc: policy,
+        accepts=lambda _m: True,
+        state=_state,
+        engine=SimpleNamespace(settings=settings),
+        agent_loop=SimpleNamespace(run=lambda *a, **kw: None),
+    )
+
+    classify_calls = []
+    slip_calls = []
+
+    def _fake_classify(_settings, image, **_kw):
+        classify_calls.append(image["data"])
+        return {"accepted": image["data"] == "img_slip", "heading": "TDVB"}
+
+    def _fake_run_erp(_intake, child, msg):
+        slip_calls.append(msg["message_id"])
+        _state(child["id"], "superseded", {"reason": "split"})
+
+    with (
+        patch("hub.production_slips.classify", side_effect=_fake_classify),
+        patch("hub.slip_reader.enabled", return_value=True),
+        patch("hub.slip_reader.run_erp_slip", side_effect=_fake_run_erp),
+    ):
+        handled_1 = run_individual_slips(
+            fake_intake,
+            {"id": "parent_1", "account": "zalo-personal-1", "thread_id": thread_id, "conversation": 16},
+            [maket_msg, slip_msg],
+        )
+        assert handled_1 is True
+        assert states["parent_1"][0] == "superseded"
+        assert slip_calls == ["m_slip"]
+
+        # Second batch only quotes the already-processed slip -> must NOT create a duplicate ERP order
+        handled_2 = run_individual_slips(
+            fake_intake,
+            {"id": "parent_2", "account": "zalo-personal-1", "thread_id": thread_id, "conversation": 16},
+            [quote_msg],
+        )
+        assert handled_2 is False
+        assert slip_calls == ["m_slip"]
+        assert len(classify_calls) == 2
+
+
+def test_artwork_checks_compare_prompt_handles_multi_artboard_for_both_and_pet(tmp_path):
+    from hub.artwork_checks import ArtworkChecks
+    from hub.store import Store
+
+    store = Store(str(tmp_path / "hub.sqlite3"))
+    engine = SimpleNamespace(store=store, settings=SimpleNamespace(gemini_model="gemini-2.5-flash", gemini_key="k", inboxes={}))
+    checks = ArtworkChecks(engine)
+    captured_prompts = []
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            payload = {
+                "file_role": "mixed",
+                "same_design": "proposed",
+                "findings": [],
+                "missing_fields": [],
+                "selections": [],
+                "print_process": "pet",
+                "process_sources": ["file_page:2"],
+                "customer_requests_sublimation": False,
+                "sublimation_message_id": "",
+                "sublimation_quote": "",
+                "process_basis": "explicit",
+                "process_reason": "ok",
+            }
+            return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(payload)}]}}]}
+
+    class _FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def post(self, _url, **kwargs):
+            captured_prompts.append(kwargs["json"]["systemInstruction"]["parts"][0]["text"])
+            return _FakeResp()
+
+    with patch("hub.artwork_checks.httpx.Client", _FakeClient):
+        for tp in ("both", "pet"):
+            checks.compare(
+                [{"text": "stub"}],
+                ["file_metadata", "brief", "file_page:1", "file_page:2"],
+                {"brief": {}, "sources": []},
+                target_process=tp,
+            )
+    assert len(captured_prompts) == 2
+    assert all("FILE NHIỀU TRANG / NHIỀU ARTBOARD" in p and "so chéo" in p for p in captured_prompts)
+
+
+def test_raster_pet_aspect_hint_and_non_pet_ignored(intake):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from hub.pet_exports import PetExports
+    from hub.raster_pet import _image_aspect_hint, process as process_raster_pet
+
+    def _png_bytes(size, art_box):
+        im = Image.new("RGB", size, (255, 255, 255))
+        for x in range(art_box[0], art_box[2]):
+            for y in range(art_box[1], art_box[3]):
+                im.putpixel((x, y), (20, 120, 40))
+        buf = BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    sq_hint = _image_aspect_hint(_png_bytes((200, 200), (20, 20, 180, 180)))
+    assert sq_hint["square_or_round"] is True
+    assert 0.99 <= sq_hint["aspect_ratio"] <= 1.01
+
+    wide_hint = _image_aspect_hint(_png_bytes((300, 150), (10, 25, 290, 125)))
+    assert wide_hint["square_or_round"] is False
+    assert wide_hint["aspect_ratio"] > 2.0
+
+    settings, store, _real_engine = intake
+    raw_sq = _png_bytes((200, 200), (20, 20, 180, 180))
+    b64_sq = base64.b64encode(raw_sq).decode()
+
+    class _FakeEngine:
+        def __init__(self):
+            self.store = SimpleNamespace(
+                db=store.db,
+                path=store.path,
+                thread=lambda account, thread_id: {"display_name": "LE DO"},
+                images=lambda ids: [{"mime_type": "image/png", "data": b64_sq} for _ in ids],
+            )
+            self.settings = SimpleNamespace(inboxes={"wa-1": {"channel": "whatsapp"}}, gemini_model="gemini-2.5-flash")
+            self.artwork_checks = SimpleNamespace(pet=PetExports(self))
+            self.order_intake = SimpleNamespace(
+                policy=lambda _acc: {"capture_policy": {"whatsapp_skip_groups": [], "whatsapp_skip_thread_ids": []}},
+                context_gate=SimpleNamespace(build=lambda _run, msgs: {"batch": [{"message_id": m["message_id"], "role": "customer", "text": m["text"], "timestamp": m.get("timestamp", 100.0)} for m in msgs]}),
+            )
+
+        def effect(self, *_a, **_kw):
+            return None
+
+    engine = _FakeEngine()
+
+    brief_payload = {
+        "id": "brief-nonpet",
+        "account": "wa-1",
+        "thread_id": "120363425914147734@g.us",
+        "conversation_id": 43,
+        "brief": {"title": "Mẫu in rằn ri"},
+        "sources": [{"message_id": "m1", "text": "mẫu này in vải mét", "images": ["im1"], "assets": []}],
+    }
+    with store.db() as db:
+        db.execute("INSERT INTO design_briefs(id,account,thread_id,conversation,run_id,payload,created) VALUES(?,?,?,?,?,?,?)", ("brief-nonpet", "wa-1", "120363425914147734@g.us", 43, "run1", json.dumps(brief_payload), time.time()))
+        db.execute("INSERT INTO captures(id,account,thread_id,message_id,revision,payload) VALUES(?,?,?,?,?,?)", ("cap1", "wa-1", "120363425914147734@g.us", "m1", 0, json.dumps({"message_id": "m1", "origin": "customer", "direction": "incoming", "timestamp": 100.0, "text": "mẫu này in vải mét"})))
+        db.execute("INSERT INTO pet_exports(id,account,state,payload,created) VALUES(?,?,?,?,?)", ("pet-nonpet", "wa-1", "scheduled", json.dumps({"brief_id": "brief-nonpet", "conversation": 43}), time.time()))
+
+    asked_parts = []
+
+    def _fake_pet_ask(_prompt, parts, _schema, **_kw):
+        asked_parts.extend(parts)
+        return {
+            "is_pet": False,
+            "non_pet_reason": "Khách yêu cầu in vải mét, không phải xuất file in PET logo",
+            "order_code": "Mau_in_ran_ri",
+            "issues": [],
+            "faces": [],
+        }
+
+    engine.artwork_checks.pet.ask = _fake_pet_ask
+    with patch("hub.order_policy.capture_allowed", return_value=True):
+        process_raster_pet(engine, "pet-nonpet")
+
+    assert any("square_or_round=true" in (p.get("text") or "") for p in asked_parts if isinstance(p, dict))
+    with store.db() as db:
+        row = db.execute("SELECT state, payload FROM pet_exports WHERE id=?", ("pet-nonpet",)).fetchone()
+    assert row["state"] == "ignored"
+    assert "Không thuộc luồng xuất PET" in json.loads(row["payload"])["review_reason"]
+
+
+def test_raster_instructions_preserve_tolerates_ocr_text_evidence_while_edit_stays_strict():
+    from hub.raster_instructions import permission, validate
+
+    ctx = {"batch": [{"message_id": "m1", "sender_id": "c1", "role": "customer", "text": "cho in gấp hàng này giúp a nhé"}]}
+    images = {"img1": ({}, {"message_id": "m1"})}
+
+    preserve_spec = {
+        "mode": "preserve",
+        "request_message_id": "m1",
+        "request_quote": "ĐỨC NHUÂN Văn minh Hiện đại Nghĩa tình",
+        "evidence": [{"kind": "text", "source_id": "m1", "quote": "ĐỨC NHUÂN Văn minh Hiện đại Nghĩa tình"}],
+        "changes": [],
+        "expected_lines": [],
+        "preserve": [],
+        "reason": "Chỉ in theo mẫu",
+    }
+    assert validate(preserve_spec, ctx, images) is False
+    assert permission(preserve_spec, ctx, images, "zalo-personal-1", "g1", "img1") is None
+
+    edit_spec = {
+        **preserve_spec,
+        "mode": "edit",
+        "request_quote": "cho in gấp hàng này giúp a nhé",
+        "changes": ["Đổi chữ"],
+    }
+    with pytest.raises(ValueError, match="Ghi chú không thuộc hội thoại nguồn"):
+        validate(edit_spec, ctx, images)
