@@ -1322,16 +1322,20 @@ def test_raster_pet_owner_hat_default_policy_avoids_keyerror(intake):
             }
         ],
     }
-    engine.artwork_checks.pet.ask = lambda *_a, **_kw: json.loads(json.dumps(plan_shirt))
-    with patch("hub.order_policy.capture_allowed", return_value=True), patch("hub.raster_router.route") as route_mock:
+    answers_shirt = iter([
+        json.loads(json.dumps(plan_shirt)),
+        {"action": "keep", "reason": "ok", "lines": ["APC"], "legible": True, "background": "white", "white_artwork": False, "blocking_issues": []},
+        {"pass": True, "issues": []},
+    ])
+    engine.artwork_checks.pet.ask = lambda *_a, **_kw: next(answers_shirt)
+    with patch("hub.order_policy.capture_allowed", return_value=True):
         process_raster_pet(engine, "pet-shirt")
-    route_mock.assert_not_called()
     with store.db() as db:
         row = db.execute("SELECT state, payload FROM pet_exports WHERE id=?", ("pet-shirt",)).fetchone()
-    assert row["state"] == "review"
+    assert row["state"] == "queued"
     payload = json.loads(row["payload"])
-    assert payload["review_issue"]["code"] == "DIMENSION_REVIEW"
-    assert "Chưa xác định sản phẩm nón" in payload["raw_review_reason"]
+    assert payload["plan"]["faces"][0]["dimensions_basis"] == "source_layout"
+    assert payload["files"][0]["width_cm"] > 0 and payload["files"][0]["height_cm"] > 0
 
     # Valid hat with owner_hat_default must also work end-to-end without KeyError.
     with store.db() as db:
@@ -1432,3 +1436,303 @@ def test_prepare_print_quote_repeated_verify_rejection_escalates(intake):
     with store.db() as db:
         assert db.execute("SELECT state FROM agent_runs").fetchone()[0] == "review"
         assert db.execute("SELECT count(*) FROM agent_proposals").fetchone()[0] == 0
+
+
+def test_raster_pet_source_layout_defaults_to_file_size_and_strips_bag_missing_fields(intake):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from hub.pet_exports import PetExports
+    from hub.raster_pet import process as process_raster_pet
+    from hub.raster_router import effective_dpi, source_file_size_cm
+
+    # 1) Embedded DPI (200 DPI) -> 400x200 px => 5.08 x 2.54 cm; no DPI -> 300 DPI fallback.
+    im_dpi = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+    im_dpi.paste((20, 90, 180, 255), (0, 0, 400, 200))
+    buf_dpi = BytesIO()
+    im_dpi.save(buf_dpi, format="PNG", dpi=(200, 200))
+    raw_dpi = buf_dpi.getvalue()
+    w_cm, h_cm, dpi_xy = source_file_size_cm(raw_dpi)
+    assert abs(dpi_xy[0] - 200.0) < 0.05 and abs(dpi_xy[1] - 200.0) < 0.05
+    assert abs(w_cm - 5.08) < 0.01 and abs(h_cm - 2.54) < 0.01
+
+    im_nodpi = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
+    im_nodpi.paste((20, 90, 180, 255), (0, 0, 600, 300))
+    buf_nodpi = BytesIO()
+    im_nodpi.save(buf_nodpi, format="PNG")
+    w2, h2, dpi2 = source_file_size_cm(buf_nodpi.getvalue())
+    assert dpi2 == (300.0, 300.0)
+    assert abs(w2 - (600 / 300 * 2.54)) < 0.01
+
+    face_src = {"product_kind": "other", "side": "front", "dimensions_basis": "source_layout", "width_cm": 0, "height_cm": 0}
+    dpi_info = effective_dpi(raw_dpi, face_src)
+    assert abs(dpi_info["target_cm"][0] - 5.08) < 0.01
+    assert abs(dpi_info["effective_dpi"] - 200.0) < 0.2
+
+    # 2) Full raster_pet.process strips bag missing_fields & exports at file size by default,
+    #    while explicit_measurement still overrides file size when customer specifies dimensions.
+    im_big = Image.new("RGBA", (1200, 600), (255, 255, 255, 255))
+    im_big.paste((15, 75, 145, 255), (50, 50, 1150, 550))
+    buf_big = BytesIO()
+    im_big.save(buf_big, format="PNG", dpi=(300, 300))
+    b64_big = base64.b64encode(buf_big.getvalue()).decode()
+
+    settings, store, _real_engine = intake
+
+    class _FakeEngine:
+        def __init__(self):
+            self.store = SimpleNamespace(
+                db=store.db,
+                path=store.path,
+                thread=lambda account, thread_id: {"display_name": "IN TUI EM KIEU"},
+                images=lambda ids: [{"mime_type": "image/png", "data": b64_big} for _ in ids],
+            )
+            self.settings = SimpleNamespace(inboxes={"z1": {"channel": "zalo"}}, gemini_model="gemini-2.5-flash")
+            self.artwork_checks = SimpleNamespace(pet=PetExports(self))
+            self.order_intake = SimpleNamespace(
+                policy=lambda _acc: {"capture_policy": {"zalo_skip_groups": [], "zalo_skip_thread_ids": []}},
+                context_gate=SimpleNamespace(build=lambda _run, msgs: {"batch": [{"message_id": m["message_id"], "role": "customer", "sender_id": "c1", "text": m["text"], "timestamp": m.get("timestamp", 100.0)} for m in msgs]}),
+            )
+
+        def effect(self, *_a, **_kw):
+            return None
+
+    engine = _FakeEngine()
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO design_briefs(id,account,thread_id,conversation,run_id,payload,created) VALUES(?,?,?,?,?,?,?)",
+            (
+                "brief-bag-pet",
+                "z1",
+                "g4988856324981147629",
+                24,
+                "run-bag-pet",
+                json.dumps({
+                    "id": "brief-bag-pet",
+                    "account": "z1",
+                    "thread_id": "g4988856324981147629",
+                    "conversation_id": 24,
+                    "brief": {
+                        "title": "Fresenius Kabi",
+                        "missing_fields": [
+                            "Kích thước thành phẩm túi (ngang, cao)",
+                            "Cữ in / khoảng cách từ mép túi cho từng mặt",
+                            "Ghi chú chữ nếu khách chưa gửi",
+                        ],
+                        "bag_panels": [{"part": "front", "print_required": True}],
+                        "bag_facts": [{"field": "print_faces", "value": "2"}],
+                    },
+                    "sources": [{"message_id": "m1", "text": "em in 850 túi (1 túi 2 mặt là 1700 PEt)", "images": ["im1"], "assets": [{"relative_path": "IN TUI EM KIEU/logo.png"}]}],
+                }),
+                time.time(),
+            ),
+        )
+        db.execute(
+            "INSERT INTO captures(id,account,thread_id,message_id,revision,payload) VALUES(?,?,?,?,?,?)",
+            ("cap-bag-pet", "z1", "g4988856324981147629", "m1", 0, json.dumps({"message_id": "m1", "origin": "customer", "direction": "incoming", "timestamp": 100.0, "text": "em in 850 túi (1 túi 2 mặt là 1700 PEt)"})),
+        )
+        db.execute(
+            "INSERT INTO pet_exports(id,account,state,payload,created) VALUES(?,?,?,?,?)",
+            ("pet-source-layout", "z1", "scheduled", json.dumps({"brief_id": "brief-bag-pet", "conversation": 24}), time.time()),
+        )
+        db.execute(
+            "INSERT INTO pet_exports(id,account,state,payload,created) VALUES(?,?,?,?,?)",
+            ("pet-explicit-size", "z1", "scheduled", json.dumps({"brief_id": "brief-bag-pet", "conversation": 24}), time.time()),
+        )
+
+    plan_source = {
+        "is_pet": True,
+        "non_pet_reason": "",
+        "order_code": "Fresenius Kabi",
+        "issues": [],
+        "faces": [
+            {
+                "image_id": "im1",
+                "side": "front",
+                "product_kind": "other",
+                "background": "white",
+                "white_artwork": False,
+                "dimensions_basis": "source_layout",
+                "width_cm": 0,
+                "height_cm": 0,
+                "color_overlay": {"mode": "keep_original", "hex_color": "", "color_name": "", "reason": "giữ nguyên"},
+                "reason": "Logo túi",
+                "instructions": {
+                    "mode": "preserve",
+                    "request_message_id": "m1",
+                    "request_quote": "em in 850 túi (1 túi 2 mặt là 1700 PEt)",
+                    "evidence": [],
+                    "changes": [],
+                    "expected_lines": [],
+                    "preserve": ["Fresenius"],
+                    "reason": "preserve",
+                },
+            }
+        ],
+    }
+    captured_briefs = []
+    answers_src = iter([
+        plan_source,
+        {"action": "keep", "reason": "ok", "lines": ["Fresenius"], "legible": True, "background": "white", "white_artwork": False, "blocking_issues": []},
+        {"pass": True, "issues": []},
+    ])
+
+    def _ask_src(_prompt, parts, _schema, **_kw):
+        for part in parts:
+            if isinstance(part, dict) and "text" in part and part["text"].startswith('{"brief":'):
+                captured_briefs.append(json.loads(part["text"])["brief"])
+                break
+        return next(answers_src)
+
+    engine.artwork_checks.pet.ask = _ask_src
+    with patch("hub.order_policy.capture_allowed", return_value=True):
+        process_raster_pet(engine, "pet-source-layout")
+
+    assert captured_briefs
+    assert "bag_panels" not in captured_briefs[0]
+    assert "bag_facts" not in captured_briefs[0]
+    assert captured_briefs[0]["missing_fields"] == ["Ghi chú chữ nếu khách chưa gửi"]
+
+    with store.db() as db:
+        src_row = db.execute("SELECT state, payload FROM pet_exports WHERE id=?", ("pet-source-layout",)).fetchone()
+    assert src_row["state"] == "queued"
+    src_payload = json.loads(src_row["payload"])
+    expected_w_cm = 1100 / 300 * 2.54
+    assert abs(src_payload["files"][0]["width_cm"] - expected_w_cm) < 0.05
+
+    plan_explicit = json.loads(json.dumps(plan_source))
+    plan_explicit["faces"][0]["dimensions_basis"] = "explicit_measurement"
+    plan_explicit["faces"][0]["width_cm"] = 8.0
+    answers_exp = iter([
+        plan_explicit,
+        {"action": "keep", "reason": "ok", "lines": ["Fresenius"], "legible": True, "background": "white", "white_artwork": False, "blocking_issues": []},
+        {"pass": True, "issues": []},
+    ])
+    engine.artwork_checks.pet.ask = lambda *_a, **_kw: next(answers_exp)
+    with patch("hub.order_policy.capture_allowed", return_value=True):
+        process_raster_pet(engine, "pet-explicit-size")
+    with store.db() as db:
+        exp_row = db.execute("SELECT state, payload FROM pet_exports WHERE id=?", ("pet-explicit-size",)).fetchone()
+    assert exp_row["state"] == "queued"
+    assert abs(json.loads(exp_row["payload"])["files"][0]["width_cm"] - 8.0) < 0.05
+
+
+def test_text_quantity_repeat_order_with_resolved_expired_quote_creates_order(intake, tmp_path):
+    from hub.evidence_document import render_document, select_sources
+    from hub.text_quantity_orders import validate_quantity_sources
+
+    # Case 1: Customer quotes expired image (resolved=True, images=[]) + sends fresh image in same batch (IN TUI EM KIEU)
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=True)
+    engine.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_KIEU", "customer_name": "IN TUI EM KIEU"}
+    engine.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+
+    expired_quote = {"message_id": "7292411051156", "client_message_id": "1764844717791", "sender_id": "4586358469601075312", "sender": "", "timestamp": 1764844717.963, "resolved": True}
+    _capture_settled(
+        store,
+        "m_qty",
+        text="em in 850 túi ( 1 túi 2 mặt là 1700 PEt ) don này em cung hoi gấp xí thôi cho e thứ 6 lấy 1 ít truoc nha a",
+        attachments=["vault:download-failed"],
+        assets=[{"id": "a" * 64, "name": "file", "kind": "image", "state": "failed", "error": "file_link_expired_or_unavailable"}],
+        quoted_image=expired_quote,
+    )
+    _capture_settled(store, "m_img", text="[Ảnh Zalo lưu trong kho NAS]", images=[IMAGE])
+    _capture_settled(store, "m_note", text="chiều 2h cha em mang vải qua nha")
+
+    assert engine.order_intake.poll()
+    r = rows(store)[0]
+    assert r["state"] == "awaiting_evidence"
+    payload = json.loads(r["payload"])
+    assert payload["orders"][0]["so_luong"] == "1700"
+    assert "7292411051156" in payload["orders"][0]["ghi_chu_mau_do"]
+    with store.db() as db:
+        srcs = select_sources(db, "wa-1", "g123", payload["messages"])
+    assert validate_quantity_sources(payload["text_quantity_order"], srcs) is True
+    _, _, pages = render_document(srcs, "TEST-KIEU-1")
+    assert len(pages) >= 1
+
+    # Case 2: Pure repeat order with ONLY resolved expired quoted_image (no fresh image in batch)
+    from test_hub import setup as hub_setup
+    s2, st2, e2 = hub_setup.__wrapped__(tmp_path / "case2")
+    s2.inboxes["wa-1"].update(channel="zalo", capture_enabled=True, archive_root=r"\\nas\files", order_intake={"enabled_after": time.time() - 300})
+    s2.erp_write = True
+    st2.bind("wa-1", "g123", "Khách - A", 10, 20)
+    e2.order_intake.sync_policy("wa-1", {"zalo_internal_members": ["Nhân viên"]})
+    _enable_agentic(s2, e2, auto_order=True)
+    e2.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_2", "customer_name": "Khách - A"}
+    e2.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+    _capture_settled(st2, "m_rep", text="in 500 cái", quoted_image=expired_quote)
+    assert e2.order_intake.poll()
+    r2 = rows(st2)[0]
+    assert r2["state"] == "awaiting_evidence"
+    p2 = json.loads(r2["payload"])
+    assert p2["orders"][0]["so_luong"] == "500"
+    assert "7292411051156" in p2["orders"][0]["ghi_chu_mau_do"]
+    with st2.db() as db:
+        srcs2 = select_sources(db, "wa-1", "g123", p2["messages"])
+    _, _, pages2 = render_document(srcs2, "TEST-REP-2")
+    assert len(pages2) >= 1
+
+    # Case 3: Unresolved quote with no fresh image must still stay in review (quote_screenshot_required=True)
+    s3, st3, e3 = hub_setup.__wrapped__(tmp_path / "case3")
+    s3.inboxes["wa-1"].update(channel="zalo", capture_enabled=True, archive_root=r"\\nas\files", order_intake={"enabled_after": time.time() - 300})
+    s3.erp_write = True
+    st3.bind("wa-1", "g123", "Khách - A", 10, 20)
+    e3.order_intake.sync_policy("wa-1", {"zalo_internal_members": ["Nhân viên"]})
+    _enable_agentic(s3, e3, auto_order=True)
+    e3.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_3", "customer_name": "Khách - A"}
+    e3.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+    _capture_settled(st3, "m_unres", text="in 500 cái", quoted_image={**expired_quote, "resolved": False})
+    assert e3.order_intake.poll()
+    r3 = rows(st3)[0]
+    assert r3["state"] == "review"
+    assert json.loads(r3["result"]).get("quote_screenshot_required") is True
+
+    # Case 4: quote_conversation_evidence.try_prepare ("in thêm 200 cái") with resolved expired quote and no screenshot
+    from hub.quote_conversation_evidence import try_prepare as try_prepare_quote_extra
+
+    s4, st4, e4 = hub_setup.__wrapped__(tmp_path / "case4")
+    s4.inboxes["wa-1"].update(channel="zalo", capture_enabled=True, archive_root=r"\\nas\files", order_intake={"enabled_after": time.time() - 300})
+    s4.erp_write = True
+    st4.bind("wa-1", "g123", "Khách - A", 10, 20)
+    e4.order_intake.sync_policy("wa-1", {"zalo_internal_members": ["Nhân viên"]})
+    _enable_agentic(s4, e4, auto_order=True)
+    e4.order_intake.resolve_customer_binding = lambda r, g: {"customer_id": "CUST_4", "customer_name": "Khách - A"}
+    e4.erp.match_order = lambda cid, mid: {"truncated": False, "matches": []}
+    msg4 = {
+        "account": "wa-1",
+        "thread_id": "g123",
+        "display_name": "Khách - A",
+        "sender": "Khách",
+        "sender_id": "c4",
+        "message_id": "m_extra",
+        "origin": "customer",
+        "direction": "incoming",
+        "timestamp": time.time() - 200,
+        "text": "in thêm 200 cái",
+        "revision": 0,
+        "recalled": False,
+        "images": [],
+        "assets": [{"id": "b" * 64, "name": "file", "kind": "image", "state": "failed", "error": "file_link_expired_or_unavailable"}],
+        "quoted_image": expired_quote,
+    }
+    _capture_settled(
+        st4,
+        "m_extra",
+        text=msg4["text"],
+        assets=msg4["assets"],
+        quoted_image=expired_quote,
+    )
+    run4_payload = {"messages": ["m_extra"], "group_name": "Khách - A", "last_timestamp": msg4["timestamp"]}
+    run4 = {"id": "run-extra-4", "account": "wa-1", "thread_id": "g123", "conversation": 10}
+    with st4.db() as db:
+        db.execute(
+            "INSERT INTO intake_runs(id,account,thread_id,conversation,state,payload,created) VALUES(?,?,?,?,?,?,?)",
+            (run4["id"], "wa-1", "g123", 10, "analyzing", json.dumps(run4_payload), time.time() - 200),
+        )
+    assert try_prepare_quote_extra(e4.order_intake, run4, run4_payload, [msg4]) is True
+    r4 = rows(st4)[0]
+    assert r4["state"] == "awaiting_evidence"
+    p4 = json.loads(r4["payload"])
+    assert p4["quote_evidence_order"].get("resolved_quote_no_screenshot") is True
+    assert p4["orders"][0]["so_luong"] == "200"

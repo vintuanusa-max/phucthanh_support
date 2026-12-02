@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import math
 from pathlib import Path
 from PIL import Image, ImageChops
 from hub.replicate_redraw import redraw
@@ -9,6 +10,22 @@ from hub.workflow_rules import hat_default_size, hat_face_policy
 
 AUTO_KEEP_MIN_DPI = 250.0
 AUTO_UPSCALE_MIN_DPI = 150.0
+
+
+def source_file_size_cm(raw: bytes, artwork_px: tuple[int, int] | None = None) -> tuple[float, float, tuple[float, float]]:
+    """Compute physical print size (cm) from source pixel size and embedded DPI (fallback 300 DPI)."""
+    with Image.open(io.BytesIO(raw)) as im:
+        dpi_raw = im.info.get('dpi')
+        if (
+            isinstance(dpi_raw, (tuple, list))
+            and len(dpi_raw) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(v) and 10.0 <= float(v) <= 2400.0 for v in dpi_raw)
+        ):
+            dpi_x, dpi_y = float(dpi_raw[0]), float(dpi_raw[1])
+        else:
+            dpi_x, dpi_y = 300.0, 300.0
+        art_w, art_h = artwork_px if artwork_px else im.size
+    return max(1, art_w) / dpi_x * 2.54, max(1, art_h) / dpi_y * 2.54, (dpi_x, dpi_y)
 
 
 def effective_dpi(raw: bytes, face: dict) -> dict:
@@ -46,6 +63,13 @@ def effective_dpi(raw: bytes, face: dict) -> dict:
         if 'owner_default_cm' not in face or 'owner_default_axis' not in face:
             hat_face_policy(face, {'id': 'pet_hat' if face.get('product_kind') == 'hat' else 'pet_general', 'height_cap_cm': None})
         w_cm, h_cm = hat_default_size(face, art_w_px, art_h_px)
+    elif basis == 'source_layout' or (not basis and not float(face.get('width_cm') or 0) and not float(face.get('height_cm') or 0)):
+        src_w_cm, src_h_cm, (dpi_x, dpi_y) = source_file_size_cm(raw, (art_w_px, art_h_px))
+        face.setdefault('source_width_cm', round(src_w_cm, 4))
+        face.setdefault('source_height_cm', round(src_h_cm, 4))
+        face.setdefault('source_dpi', [round(dpi_x, 2), round(dpi_y, 2)])
+        w_cm = float(face['source_width_cm'])
+        h_cm = float(face['source_height_cm'])
     else:
         w_cm = float(face.get('width_cm') or 0)
         h_cm = float(face.get('height_cm') or 0)

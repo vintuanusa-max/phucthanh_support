@@ -268,7 +268,20 @@ def try_prepare(intake,run,payload,messages,*,batch=False):
         current_sources=sources
         if previous:
             sources=sorted(previous['sources']+sources,key=lambda x:(x['timestamp'],x['message_id']))
-    if any(x.get('quoted_image') and not x.get('images') for x in sources):
+    has_batch_customer_image = any(
+        s.get('origin') == 'customer'
+        and not s.get('revision')
+        and not s.get('recalled')
+        and not s.get('quoted_image')
+        and s.get('images')
+        for s in sources
+    )
+    if any(
+        x.get('quoted_image')
+        and not x.get('images')
+        and not (x['quoted_image'].get('resolved') or has_batch_customer_image)
+        for x in sources
+    ):
         intake.state(run['id'],'review',{'reason':'Số lượng đã rõ; cần chụp đúng đoạn chat Zalo có ảnh trích dẫn làm bằng chứng trước khi lên đơn.','quote_screenshot_required':True})
         return True
     binding=intake.resolve_customer_binding(run,payload['group_name'])
@@ -294,9 +307,16 @@ def try_prepare(intake,run,payload,messages,*,batch=False):
     if previous:
         payload['previous_image_batch']={k:v for k,v in previous.items() if k!='sources'}
     extra_notes=''
-    if not batch and quantity.get('line_note'):
-        notes=[x.get('text','').strip() for x in sources if x['message_id']!=m['message_id'] and x.get('origin')=='customer' and not x.get('recalled') and not x.get('revision') and x.get('text','').strip() and not x.get('text','').strip().startswith('[')]
-        extra_notes='\n'.join(notes)
+    if not batch:
+        expired_quotes = [str(x['quoted_image'].get('message_id') or '') for x in sources if x.get('quoted_image') and x['quoted_image'].get('resolved') and not x.get('images')]
+        expired_quotes = [q for q in expired_quotes if q]
+        if quantity.get('line_note') or expired_quotes:
+            note_parts = []
+            if expired_quotes:
+                note_parts.append('Đặt lại theo mẫu trích dẫn cũ (ID ảnh gốc: ' + ', '.join(expired_quotes) + '); đối chiếu mẫu có sẵn.')
+            notes=[x.get('text','').strip() for x in sources if x['message_id']!=m['message_id'] and x.get('origin')=='customer' and not x.get('recalled') and not x.get('revision') and x.get('text','').strip() and not x.get('text','').strip().startswith('[')]
+            note_parts.extend(notes)
+            extra_notes='\n'.join(note_parts)
     marker={'source_digest':fingerprint(source),'quantity_message_id':m['message_id'],'sources':source_proof(sources),**quantity,**({'image_sources':photos} if quantity.get('per_image') else {}),**({'file_sources':files} if quantity.get('per_file') else {})}
     if extra_notes:
         marker['extra_notes']=extra_notes

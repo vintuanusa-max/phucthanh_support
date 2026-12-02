@@ -953,6 +953,8 @@ class OrderIntake:
                         import hashlib
                         hashes=[hashlib.sha256(base64.b64decode(im['data'])).hexdigest() for m in messages for im in m.get('images',[])]
                         valid=len(messages)==1 and hashes==marker['image_hashes']
+                    elif marker.get('resolved_quote_no_screenshot'):
+                        valid=len(messages)==1 and bool((messages[0].get('quoted_image') or {}).get('resolved'))
                     else:
                         valid = len(messages)==1 and load(db,messages[0]) is not None
                 if not valid or marker.get('source_digest')!=fingerprint(messages[0]) or marker.get('quantity')!=explicit_extra(messages[0]):
