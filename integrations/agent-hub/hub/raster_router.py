@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from PIL import Image, ImageChops
 from hub.replicate_redraw import redraw
-from hub.workflow_rules import hat_default_size
+from hub.workflow_rules import hat_default_size, hat_face_policy
 
 AUTO_KEEP_MIN_DPI = 250.0
 AUTO_UPSCALE_MIN_DPI = 150.0
@@ -43,6 +43,8 @@ def effective_dpi(raw: bytes, face: dict) -> dict:
 
     basis = face.get('dimensions_basis')
     if basis == 'owner_hat_default':
+        if 'owner_default_cm' not in face or 'owner_default_axis' not in face:
+            hat_face_policy(face, {'id': 'pet_hat' if face.get('product_kind') == 'hat' else 'pet_general', 'height_cap_cm': None})
         w_cm, h_cm = hat_default_size(face, art_w_px, art_h_px)
     else:
         w_cm = float(face.get('width_cm') or 0)

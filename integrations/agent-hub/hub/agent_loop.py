@@ -31,7 +31,7 @@ TOOLS=[
  declaration('handoff_design_sample','Stage a source-bound sample/redraw or design-file export request for existing internal design pipeline. Not ERP, no public send. Use for logo followed by lam mau/len mau; also production slips plus design files. Can accompany an order proposal.',{'source_message_ids':{'type':'ARRAY','items':S},'reason':S},['source_message_ids','reason']),
  declaration('handoff_print_approval','Reconcile customer print approval with existing Hub approval flow; never sends directly or creates ERP.',{'source_message_ids':{'type':'ARRAY','items':S,'description':'Chỉ ID tin nhắn xác nhận in của khách hàng (role=customer) trong batch hiện tại; KHÔNG đưa ID ảnh mẫu hoặc tin nhắn của nhân viên.'},'reason':S},['source_message_ids','reason']),
  declaration('lookup_print_price','Read only approved pricing rows from the company workbook; never invent rates.',{'service':S},['service']),
- declaration('prepare_print_quote','Verify customer quote request and dimensions, calculate from workbook, then save internal preview. Missing data asks one private question; ambiguous rates require staff. Never creates ERP.',{'rule':{'type':'STRING','enum':['pet_meter','transfer_meter','pet_area','transfer_hat_child','transfer_hat_adult','pet_finished_hat','transfer_bag','cut_pet_meter','laser_panel','laser_perimeter','canavi']},'width_cm':{'type':'NUMBER'},'height_cm':{'type':'NUMBER'},'quantity':{'type':'NUMBER'},'quantity_unit':{'type':'STRING','enum':['meter','piece']},'shape':{'type':'STRING','enum':['rectangle','other']},'source_message_ids':{'type':'ARRAY','items':S}},['rule','source_message_ids']),
+ declaration('prepare_print_quote','ONLY for customer price/quote inquiries (hỏi giá/báo giá); NEVER use when customer confirms a printing order quantity (use propose_order_draft instead). Verify customer quote request and dimensions, calculate from workbook, then save internal preview. Missing data asks one private question; ambiguous rates require staff. Never creates ERP.',{'rule':{'type':'STRING','enum':['pet_meter','transfer_meter','pet_area','transfer_hat_child','transfer_hat_adult','pet_finished_hat','transfer_bag','cut_pet_meter','laser_panel','laser_perimeter','canavi']},'width_cm':{'type':'NUMBER'},'height_cm':{'type':'NUMBER'},'quantity':{'type':'NUMBER'},'quantity_unit':{'type':'STRING','enum':['meter','piece']},'shape':{'type':'STRING','enum':['rectangle','other']},'source_message_ids':{'type':'ARRAY','items':S}},['rule','source_message_ids']),
  declaration('get_order_status','Read live order for the mapped customer only. Phone is not authorization.',{'order_id':S,'phone':S},['order_id']),
  declaration('propose_order_draft','Save internal proposal only, NOT a real ERP order. Do not guess quantity.',
    {'items':{'type':'ARRAY','items':{'type':'OBJECT','properties':{'print_position_group':{'type':'STRING','nullable':True},'ma_san_pham':{'type':'STRING','nullable':True},'so_luong':{'type':'NUMBER'},'ten_don_hang':{'type':'STRING','nullable':True,'description':'Với phiếu lệnh sản xuất: BẮT BUỘC điền nguyên văn ô "Mã Sản phẩm" trên phiếu (ví dụ TB3VB-TRUOO.11, HN1VB-JC.11, GV2VB-HHG.11, HN2VB-HOANGTRA.11-MẪU); TUYỆT ĐỐI KHÔNG điền ô "Tên sản phẩm" (như "Túi TRUOO", "TÚI JC", "Túi vải canvas"). Ô "Tên sản phẩm" ghi vào ten_mau. Không ghép chất liệu hay vị trí in; mọi dòng cùng đơn dùng CHÍNH XÁC cùng một ten_don_hang; chỉ để null nếu ô Mã Sản phẩm trên phiếu bị mờ/trống.'},'ten_mau':S,'ghi_chu_mau_do':S},'required':['ma_san_pham','so_luong']}},'reference_message_ids':{'type':'ARRAY','items':S},'history_binding':{'type':'OBJECT','properties':{k:S for k in ('current_message_id','current_quote','reference_message_id','reference_quote','reason')}},'fabric':S,'sample_flag':{'type':'BOOLEAN'},'source_message_ids':{'type':'ARRAY','items':S,'description':'Chỉ các ID tin nhắn thuộc batch hiện tại; KHÔNG đưa ID tin cũ hay quoted_image.message_id (nguồn lịch sử ghi vào reference_message_ids).'}},['items','source_message_ids']),
@@ -483,6 +483,7 @@ class AgentLoop:
                                 already_note = any(t.get('result', {}).get('state') == 'repair_slip_note' for t in trace)
                                 already_both = any(t.get('result', {}).get('state') == 'repair_slip_fields' for t in trace)
                                 already_verify_repair = any(t.get('result', {}).get('state') == 'repair_proposal_from_verifier' for t in trace)
+                                already_quote_verify_repair = any(t.get('result', {}).get('state') == 'repair_quote_from_verifier' for t in trace)
                                 if name == 'propose_order_draft' and context.get('canavi_slip_images') and len(source_ids) == 1:
                                     if name_only and not already_name:
                                         result = {'state':'repair_slip_order_name','issues':issues,
@@ -503,6 +504,17 @@ class AgentLoop:
                                         'instruction': (
                                             'Bộ kiểm chứng phát hiện đề xuất propose_order_draft còn thiếu/sai so với tin nguồn (xem issues). '
                                             'Hãy sửa đề xuất, bổ sung đầy đủ các dòng sản phẩm, số lượng và ghi chú đúng theo tin gốc trong batch hiện tại (không bịa ngoài nguồn) rồi gọi lại propose_order_draft một lần.'
+                                        ),
+                                    }
+                                elif name == 'prepare_print_quote' and err_text.startswith('VERIFY_REJECTED:') and bool(issues) and not already_quote_verify_repair:
+                                    result = {
+                                        'state': 'repair_quote_from_verifier',
+                                        'reason': getattr(exc, 'verification', {}).get('reason', err_text),
+                                        'issues': issues,
+                                        'instruction': (
+                                            'Bộ kiểm chứng từ chối prepare_print_quote (xem issues). '
+                                            'Nếu khách thực chất đang đặt hàng với số lượng cụ thể (INCORRECT_TOOL), hãy chuyển sang gọi propose_order_draft đúng theo tin nguồn trong batch hiện tại; '
+                                            'nếu thiếu hoặc sai thông số báo giá, sửa theo đúng nguồn hoặc báo nhân viên, không tự bịa số liệu.'
                                         ),
                                     }
                                 else:

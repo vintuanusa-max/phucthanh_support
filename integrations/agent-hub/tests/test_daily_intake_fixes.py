@@ -1219,3 +1219,216 @@ def test_injae_text_before_media_meter_lots_split_independently_and_drop_qa(inta
         "Lô 1126": ["m8", "m9", "m10"],
         "Lô 1120": ["m11", "m12", "m13", "m14"],
     }
+
+
+def test_raster_pet_owner_hat_default_policy_avoids_keyerror(intake):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from hub.pet_exports import PetExports
+    from hub.raster_pet import process as process_raster_pet
+    from hub.raster_router import effective_dpi
+
+    im = Image.new("RGBA", (700, 700), (255, 255, 255, 255))
+    im.paste((20, 80, 160, 255), (20, 20, 680, 680))
+    buf = BytesIO()
+    im.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+    b64_png = base64.b64encode(raw_png).decode()
+
+    # Standalone effective_dpi must populate hat defaults before hat_default_size (no KeyError).
+    hat_face = {"product_kind": "hat", "side": "front", "dimensions_basis": "owner_hat_default"}
+    dpi_info = effective_dpi(raw_png, hat_face)
+    assert dpi_info["target_cm"][1] == 6.5
+    assert dpi_info["effective_dpi"] > 0
+
+    settings, store, _real_engine = intake
+
+    class _FakeEngine:
+        def __init__(self):
+            self.store = SimpleNamespace(
+                db=store.db,
+                path=store.path,
+                thread=lambda account, thread_id: {"display_name": "VIET NGUYEN IN PET"},
+                images=lambda ids: [{"mime_type": "image/png", "data": b64_png} for _ in ids],
+            )
+            self.settings = SimpleNamespace(inboxes={"z1": {"channel": "zalo"}}, gemini_model="gemini-2.5-flash")
+            self.artwork_checks = SimpleNamespace(pet=PetExports(self))
+            self.order_intake = SimpleNamespace(
+                policy=lambda _acc: {"capture_policy": {"zalo_skip_groups": [], "zalo_skip_thread_ids": []}},
+                context_gate=SimpleNamespace(build=lambda _run, msgs: {"batch": [{"message_id": m["message_id"], "role": "customer", "sender_id": "c1", "text": m["text"], "timestamp": m.get("timestamp", 100.0)} for m in msgs]}),
+            )
+
+        def effect(self, *_a, **_kw):
+            return None
+
+    engine = _FakeEngine()
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO design_briefs(id,account,thread_id,conversation,run_id,payload,created) VALUES(?,?,?,?,?,?,?)",
+            (
+                "brief-shirt",
+                "z1",
+                "g3766309477088053650",
+                93,
+                "run-shirt",
+                json.dumps({
+                    "id": "brief-shirt",
+                    "account": "z1",
+                    "thread_id": "g3766309477088053650",
+                    "conversation_id": 93,
+                    "brief": {"title": "An Phat Cuong"},
+                    "sources": [{"message_id": "m1", "text": "mã này cho e 100 pet e dag buf áo về", "images": ["im1"], "assets": [{"relative_path": "VIET NGUYEN/logo.png"}]}],
+                }),
+                time.time(),
+            ),
+        )
+        db.execute(
+            "INSERT INTO captures(id,account,thread_id,message_id,revision,payload) VALUES(?,?,?,?,?,?)",
+            ("cap-shirt", "z1", "g3766309477088053650", "m1", 0, json.dumps({"message_id": "m1", "origin": "customer", "direction": "incoming", "timestamp": 100.0, "text": "mã này cho e 100 pet e dag buf áo về"})),
+        )
+        db.execute(
+            "INSERT INTO pet_exports(id,account,state,payload,created) VALUES(?,?,?,?,?)",
+            ("pet-shirt", "z1", "scheduled", json.dumps({"brief_id": "brief-shirt", "conversation": 93}), time.time()),
+        )
+
+    plan_shirt = {
+        "is_pet": True,
+        "non_pet_reason": "",
+        "order_code": "An Phat Cuong",
+        "issues": [],
+        "faces": [
+            {
+                "image_id": "im1",
+                "side": "front",
+                "product_kind": "other",
+                "background": "white",
+                "white_artwork": False,
+                "dimensions_basis": "owner_hat_default",
+                "width_cm": 0,
+                "height_cm": 0,
+                "color_overlay": {"mode": "keep_original", "hex_color": "", "color_name": "", "reason": "giữ nguyên"},
+                "reason": "Logo trước áo",
+                "instructions": {
+                    "mode": "preserve",
+                    "request_message_id": "m1",
+                    "request_quote": "mã này cho e 100 pet e dag buf áo về",
+                    "evidence": [],
+                    "changes": [],
+                    "expected_lines": [],
+                    "preserve": ["APC"],
+                    "reason": "preserve",
+                },
+            }
+        ],
+    }
+    engine.artwork_checks.pet.ask = lambda *_a, **_kw: json.loads(json.dumps(plan_shirt))
+    with patch("hub.order_policy.capture_allowed", return_value=True), patch("hub.raster_router.route") as route_mock:
+        process_raster_pet(engine, "pet-shirt")
+    route_mock.assert_not_called()
+    with store.db() as db:
+        row = db.execute("SELECT state, payload FROM pet_exports WHERE id=?", ("pet-shirt",)).fetchone()
+    assert row["state"] == "review"
+    payload = json.loads(row["payload"])
+    assert payload["review_issue"]["code"] == "DIMENSION_REVIEW"
+    assert "Chưa xác định sản phẩm nón" in payload["raw_review_reason"]
+
+    # Valid hat with owner_hat_default must also work end-to-end without KeyError.
+    with store.db() as db:
+        db.execute(
+            "INSERT INTO pet_exports(id,account,state,payload,created) VALUES(?,?,?,?,?)",
+            ("pet-hat", "z1", "scheduled", json.dumps({"brief_id": "brief-shirt", "conversation": 93}), time.time()),
+        )
+    plan_hat = json.loads(json.dumps(plan_shirt))
+    plan_hat["faces"][0]["product_kind"] = "hat"
+    answers = iter([
+        plan_hat,
+        {"action": "keep", "reason": "ok", "lines": ["APC"], "legible": True, "background": "white", "white_artwork": False, "blocking_issues": []},
+        {"pass": True, "issues": []},
+    ])
+    engine.artwork_checks.pet.ask = lambda *_a, **_kw: next(answers)
+    with patch("hub.order_policy.capture_allowed", return_value=True):
+        process_raster_pet(engine, "pet-hat")
+    with store.db() as db:
+        hat_row = db.execute("SELECT state, payload FROM pet_exports WHERE id=?", ("pet-hat",)).fetchone()
+    assert hat_row["state"] == "queued"
+    hat_payload = json.loads(hat_row["payload"])
+    assert abs(hat_payload["files"][0]["height_cm"] - 6.5) < 0.05
+
+
+def test_prepare_print_quote_incorrect_tool_repairs_to_order_draft(intake):
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=False)
+    _capture_settled(store, "1", text="Số 70 in karô 5 màu mỗi màu 4m, tổng là 40m nha")
+    calls = []
+
+    def step(_settings, contents):
+        calls.append(contents[-1])
+        if len(calls) == 1:
+            return {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "prepare_print_quote",
+                            "args": {"rule": "pet_meter", "quantity": 40, "quantity_unit": "meter", "shape": "rectangle", "source_message_ids": ["1"]},
+                        }
+                    }
+                ],
+            }
+        if len(calls) == 2:
+            resp = contents[-1]["parts"][0]["functionResponse"]["response"]
+            assert resp["state"] == "repair_quote_from_verifier"
+            return {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "propose_order_draft",
+                            "args": {"items": [{"ma_san_pham": "MET", "ten_mau": "Số 70 in karô", "so_luong": 40, "ghi_chu_mau_do": "5 màu mỗi màu 4m"}], "source_message_ids": ["1"]},
+                        }
+                    }
+                ],
+            }
+        return {"role": "model", "parts": [{"text": "Đã chuyển sang đề xuất đơn."}]}
+
+    def verify(_settings, _context, name, _args):
+        if name == "prepare_print_quote":
+            exc = ValueError("VERIFY_REJECTED: Khách đặt hàng tổng 40m, không phải báo giá; INCORRECT_TOOL [tool]: Dùng propose_order_draft")
+            exc.verification = {
+                "approved": False,
+                "reason": "Khách đã chốt số lượng đặt hàng (40m), không phải hỏi giá.",
+                "issues": [{"code": "INCORRECT_TOOL", "field": "tool", "source_message_ids": ["1"], "repair": "Sử dụng propose_order_draft thay vì prepare_print_quote."}],
+            }
+            raise exc
+        return {"approved": True, "reason": "OK", "issues": []}
+
+    with patch("hub.agent_loop.model_step", side_effect=step), patch("hub.agent_loop.verify_action", side_effect=verify):
+        assert engine.order_intake.poll()
+
+    assert not engine.erp.calls
+    with store.db() as db:
+        assert db.execute("SELECT state FROM agent_runs").fetchone()[0] == "completed"
+        assert db.execute("SELECT count(*) FROM agent_proposals").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM agent_actions WHERE state='uncertain'").fetchone()[0] == 0
+
+
+def test_prepare_print_quote_repeated_verify_rejection_escalates(intake):
+    settings, store, engine = intake
+    _enable_agentic(settings, engine, auto_order=False)
+    _capture_settled(store, "1", text="Số 70 in karô tổng 40m")
+    quote_call = {"role": "model", "parts": [{"functionCall": {"name": "prepare_print_quote", "args": {"rule": "pet_meter", "quantity": 40, "quantity_unit": "meter", "source_message_ids": ["1"]}}}]}
+    quote_call_2 = {"role": "model", "parts": [{"functionCall": {"name": "prepare_print_quote", "args": {"rule": "transfer_meter", "quantity": 40, "quantity_unit": "meter", "source_message_ids": ["1"]}}}]}
+
+    def verify(_settings, _context, _name, _args):
+        exc = ValueError("VERIFY_REJECTED: Không phải báo giá")
+        exc.verification = {"approved": False, "reason": "Không phải báo giá", "issues": [{"code": "INCORRECT_TOOL", "field": "tool", "repair": "Dùng propose_order_draft"}]}
+        raise exc
+
+    with patch("hub.agent_loop.model_step", side_effect=[quote_call, quote_call_2]), patch("hub.agent_loop.verify_action", side_effect=verify):
+        assert engine.order_intake.poll()
+
+    assert not engine.erp.calls
+    with store.db() as db:
+        assert db.execute("SELECT state FROM agent_runs").fetchone()[0] == "review"
+        assert db.execute("SELECT count(*) FROM agent_proposals").fetchone()[0] == 0
